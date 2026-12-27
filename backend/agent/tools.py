@@ -4,14 +4,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Type
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.config import FAMILY_TIME_WINDOWS
-from backend.models import AvailabilitySlot, FamilyEvent, FamilyUpdate, Member, UpdateStatus
+from backend.availability import AvailabilityCalculator
+from backend.models import FamilyEvent, FamilyUpdate, Member, UpdateStatus
 
 DEFAULT_CALL_MINUTES = 15
 
@@ -147,6 +148,36 @@ def resolve_time_preference(value: str | None, *, now: datetime, family_timezone
     if time_match:
         exact_minute = int(time_match.group(1)) * 60 + int(time_match.group(2))
         remaining = remaining.replace(time_match.group(0), " ")
+    timezone_matches = re.findall(
+        r"(?<![A-Za-z0-9_])([A-Za-z_+-]+/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*)(?![A-Za-z0-9_])",
+        value.strip(),
+        flags=re.IGNORECASE,
+    )
+    if timezone_matches:
+        if len(timezone_matches) != 1 or exact_minute is None:
+            return TimePreference(ambiguous=True)
+        try:
+            requested_timezone = ZoneInfo(timezone_matches[0])
+        except ZoneInfoNotFoundError:
+            return TimePreference(ambiguous=True)
+        requested_day = day or local_now.date()
+        requested_minute = exact_minute if exact_minute is not None else 0
+        requested_wall_time = datetime.combine(
+            requested_day,
+            time(hour=requested_minute // 60, minute=requested_minute % 60),
+        )
+        first = requested_wall_time.replace(tzinfo=requested_timezone, fold=0)
+        second = requested_wall_time.replace(tzinfo=requested_timezone, fold=1)
+        first_utc = first.astimezone(timezone.utc)
+        second_utc = second.astimezone(timezone.utc)
+        if first_utc.astimezone(requested_timezone).replace(tzinfo=None) != requested_wall_time:
+            return TimePreference(ambiguous=True)
+        if first.utcoffset() != second.utcoffset() and first_utc != second_utc:
+            return TimePreference(ambiguous=True)
+        converted = first.astimezone(family_timezone)
+        day = converted.date()
+        exact_minute = converted.hour * 60 + converted.minute
+        remaining = remaining.replace(timezone_matches[0].casefold(), " ", 1)
     leftover = re.sub(r"\b(at|on|around|today|tomorrow)\b|आज|उद्या|कल|आज|aaj|kal", " ", remaining)
     leftover = re.sub(r"[^a-z0-9]+", "", leftover)
     if leftover:
@@ -206,13 +237,8 @@ class FamilyToolbox:
         rows = self.db.scalars(select(FamilyEvent).where(FamilyEvent.family_id == self.actor.family_id).order_by(FamilyEvent.starts_at).limit(args.limit)).all()
         return [{"title": row.title, "starts_at": row.starts_at.isoformat()} for row in rows]
 
-    def _availability(self, member_id: uuid.UUID) -> list[tuple[datetime, datetime]]:
-        rows = self.db.scalars(select(AvailabilitySlot).where(AvailabilitySlot.family_id == self.actor.family_id, AvailabilitySlot.member_id == member_id, AvailabilitySlot.confirmed.is_(True))).all()
-        return [
-            (row.starts_at if row.starts_at.tzinfo else row.starts_at.replace(tzinfo=timezone.utc),
-             row.ends_at if row.ends_at.tzinfo else row.ends_at.replace(tzinfo=timezone.utc))
-            for row in rows
-        ]
+    def _availability(self, member_id: uuid.UUID, *, now: datetime | None = None) -> list[tuple[datetime, datetime]]:
+        return AvailabilityCalculator(self.db, now=now).free_intervals(self.actor.family_id, member_id)
 
     def read_shared_availability(self, args: CommonAvailabilityArgs) -> dict:
         result = self.find_common_availability(args)
@@ -224,8 +250,8 @@ class FamilyToolbox:
             return {"matches": resolved, "slots": [], "clarification": "Which family member did you mean?" if resolved else "I could not find that family member."}
         target_id = uuid.UUID(resolved[0]["id"])
         current = now or datetime.now(timezone.utc)
-        left = self._availability(self.actor.id)
-        right = self._availability(target_id)
+        left = self._availability(self.actor.id, now=current)
+        right = self._availability(target_id, now=current)
         preference = resolve_time_preference(args.preferred_time, now=current, family_timezone=self.timezone, windows=self.time_windows)
         if preference.ambiguous:
             return {"matches": resolved, "slots": [], "clarification": "Please give a date (for example tomorrow) or an exact 24-hour time (for example 18:30)."}

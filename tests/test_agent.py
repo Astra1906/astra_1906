@@ -17,8 +17,8 @@ from backend.agent.tools import CommonAvailabilityArgs, FamilyToolbox, intersect
 from backend.api import agent as agent_api, family as family_api
 from backend.api.dependencies import get_voice_service
 from backend.db import Base, get_db
-from backend.main import app
-from backend.schemas.intent import CallRequest, Intent, IntentResult
+from backend.main import app, rate_limiter
+from backend.schemas.intent import AvailabilityUpdate, CallRequest, Intent, IntentResult
 
 
 class FakeIntentService:
@@ -46,6 +46,8 @@ class FakeLLM:
 
 @pytest.fixture
 def agent_db(monkeypatch):
+    with rate_limiter._lock:
+        rate_limiter._entries.clear()
     engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
@@ -158,7 +160,7 @@ def test_exact_iso_date_and_time_selects_slot_inside_shared_availability(agent_d
     local = desired.astimezone(ZoneInfo("Asia/Kolkata"))
     extracted = FakeIntentService(IntentResult(
         intents=[Intent.REQUEST_CALL],
-        call_requests=[CallRequest(target="Ravi", preferred_time=f"{local:%Y-%m-%d} {local:%H:%M}")],
+        call_requests=[CallRequest(target="Ravi", preferred_time=f"{local:%Y-%m-%d} at {local:%H:%M} Asia/Kolkata")],
     ))
     with sessions() as db:
         actor = db.get(models.Member, ids["actor"])
@@ -219,6 +221,36 @@ def test_stale_availability_prevents_approval(agent_db):
     assert response.status_code == 409
 
 
+def test_agent_busy_schedule_request_returns_draft_without_persisting(agent_db):
+    sessions, ids = agent_db
+    with sessions() as db:
+        actor = db.get(models.Member, ids["actor"])
+        intent = IntentResult(intents=[Intent.UPDATE_AVAILABILITY], availability=[AvailabilityUpdate(time_reference="every weekday 9 AM to 4 PM")])
+        result = AgentService(db, actor, intent_service=FakeIntentService(result=intent), llm_service=FakeLLM(), now=datetime(2026, 12, 26, tzinfo=timezone.utc)).run("I have college every weekday from 9 AM to 4 PM")
+        assert result["schedule_draft"]["recurrence_weekdays"] == [0, 1, 2, 3, 4]
+        assert result["schedule_draft"]["start_time"] == "09:00:00"
+        assert any(step["node"] == "draft_busy_schedule" and step["status"] == "review_required" for step in result["trace"])
+        assert db.scalar(select(models.BusyInterval.id)) is None
+
+
+def test_approval_accepts_exact_time_later_than_first_two_slots_in_overlap(monkeypatch, agent_db):
+    sessions, ids = agent_db
+    from zoneinfo import ZoneInfo
+    desired = ids["start"] + timedelta(minutes=40)
+    local = desired.astimezone(ZoneInfo("Asia/Kolkata"))
+    extracted = FakeIntentService(IntentResult(
+        intents=[Intent.REQUEST_CALL],
+        call_requests=[CallRequest(target="Ravi", preferred_time=f"{local:%Y-%m-%d} at {local:%H:%M} Asia/Kolkata")],
+    ))
+    monkeypatch.setattr(agent_api, "AgentService", lambda db, actor: AgentService(db, actor, intent_service=extracted, llm_service=FakeLLM()))
+    client, headers = client_for(ids["actor"])
+    action = client.post("/api/v1/agent/interactions", headers=headers, json={"message": "call Ravi at an exact time"}).json()["pending_action"]
+    assert datetime.fromisoformat(action["starts_at"]).astimezone(timezone.utc) == desired.astimezone(timezone.utc)
+    approved = client.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=headers, json={"approved": True})
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+
+
 def test_only_recipient_can_respond_to_invitation(agent_db):
     _, ids = agent_db
     requester, requester_headers = client_for(ids["actor"])
@@ -244,6 +276,153 @@ def test_recipient_can_accept_decline_or_request_reschedule(agent_db, choice, ex
     response = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": choice})
     assert response.status_code == 200
     assert response.json()["status"] == expected
+
+
+def test_reschedule_request_can_be_withdrawn_by_accepting_original_call(agent_db):
+    _, ids = agent_db
+    requester, requester_headers = client_for(ids["actor"])
+    action = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi"}).json()["pending_action"]
+    requester.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=requester_headers, json={"approved": True})
+    proposal = requester.get("/api/v1/agent/call-proposals?direction=outgoing", headers=requester_headers).json()[0]
+    recipient, recipient_headers = client_for(ids["target"])
+    requested = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "request_reschedule"})
+    assert requested.json()["status"] == "reschedule_requested"
+    accepted = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "accept"})
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "confirmed"
+    repeated = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "request_reschedule"})
+    assert repeated.status_code == 409
+
+
+def test_reschedule_request_can_be_declined(agent_db):
+    _, ids = agent_db
+    requester, requester_headers = client_for(ids["actor"])
+    action = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi"}).json()["pending_action"]
+    requester.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=requester_headers, json={"approved": True})
+    proposal = requester.get("/api/v1/agent/call-proposals?direction=outgoing", headers=requester_headers).json()[0]
+    recipient, recipient_headers = client_for(ids["target"])
+    recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "request_reschedule"})
+    declined = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "decline"})
+    assert declined.status_code == 200
+    assert declined.json()["status"] == "declined"
+
+
+def test_recipient_revised_time_requires_approval_and_preserves_proposal_history(monkeypatch, agent_db):
+    sessions, ids = agent_db
+    from zoneinfo import ZoneInfo
+    desired = ids["start"] + timedelta(minutes=40)
+    local = desired.astimezone(ZoneInfo("Asia/Kolkata"))
+    requester, requester_headers = client_for(ids["actor"])
+    initial_action = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi"}).json()["pending_action"]
+    requester.post(f"/api/v1/agent/actions/{initial_action['id']}/decision", headers=requester_headers, json={"approved": True})
+    original = requester.get("/api/v1/agent/call-proposals?direction=outgoing", headers=requester_headers).json()[0]
+    recipient, recipient_headers = client_for(ids["target"])
+    invalid_state = requester.post(f"/api/v1/agent/call-proposals/{original['id']}/reschedule", headers=requester_headers, json={"message": "call Ravi"})
+    assert invalid_state.status_code == 409
+    recipient.post(f"/api/v1/agent/call-proposals/{original['id']}/response", headers=recipient_headers, json={"response": "request_reschedule"})
+    outsider_client, outsider_headers = client_for(ids["outsider"])
+    unauthorized = outsider_client.post(f"/api/v1/agent/call-proposals/{original['id']}/reschedule", headers=outsider_headers, json={"message": "call Dev"})
+    assert unauthorized.status_code == 404
+    with sessions() as db:
+        nonparticipant = models.Member(family_id=ids["family"], display_name="Sita")
+        db.add(nonparticipant)
+        db.commit()
+        nonparticipant_id = nonparticipant.id
+    same_family_client, same_family_headers = client_for(nonparticipant_id)
+    forbidden = same_family_client.post(f"/api/v1/agent/call-proposals/{original['id']}/reschedule", headers=same_family_headers, json={"message": "call Dev"})
+    assert forbidden.status_code == 403
+
+    revised_intent = FakeIntentService(IntentResult(
+        intents=[Intent.REQUEST_CALL],
+        call_requests=[CallRequest(target="Dev", preferred_time=f"{local:%Y-%m-%d} at {local:%H:%M} Asia/Kolkata")],
+    ))
+    monkeypatch.setattr(agent_api, "AgentService", lambda db, actor, reschedule_of_id=None: AgentService(db, actor, intent_service=revised_intent, llm_service=FakeLLM(), reschedule_of_id=reschedule_of_id))
+    prepared = recipient.post(f"/api/v1/agent/call-proposals/{original['id']}/reschedule", headers=recipient_headers, json={"message": "I can speak with Dev at this time"})
+    assert prepared.status_code == 200
+    action = prepared.json()["pending_action"]
+    assert action["reschedule_of_id"] == original["id"]
+    with sessions() as db:
+        assert db.get(models.CallProposal, uuid.UUID(original["id"])).status == models.ProposalStatus.RESCHEDULE_REQUESTED
+        assert db.scalar(select(func.count()).select_from(models.CallProposal)) == 1
+
+    approved = recipient.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=recipient_headers, json={"approved": True})
+    assert approved.status_code == 200
+    revised = approved.json()["proposal"]
+    assert revised["reschedule_of_id"] == original["id"]
+    assert revised["requester_id"] == str(ids["target"])
+    assert revised["target_id"] == str(ids["actor"])
+    with sessions() as db:
+        old = db.get(models.CallProposal, uuid.UUID(original["id"]))
+        new = db.get(models.CallProposal, uuid.UUID(revised["id"]))
+        assert old.status == models.ProposalStatus.SUPERSEDED
+        assert new.status == models.ProposalStatus.PROPOSED
+        assert new.reschedule_of_id == old.id
+        notice = db.scalar(select(models.Notification).where(models.Notification.member_id == ids["actor"], models.Notification.content.contains("revised time")))
+        assert notice is not None and "revised time" in notice.content
+
+    duplicate_intent = FakeIntentService(IntentResult(
+        intents=[Intent.REQUEST_CALL],
+        call_requests=[CallRequest(target="Ravi", preferred_time=f"{local:%Y-%m-%d} at {local:%H:%M} Asia/Kolkata")],
+    ))
+    monkeypatch.setattr(agent_api, "AgentService", lambda db, actor: AgentService(db, actor, intent_service=duplicate_intent, llm_service=FakeLLM()))
+    duplicate = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi at that time"}).json()
+    assert duplicate["pending_action"] is None
+    assert "already an active invitation" in duplicate["response_text"]
+
+
+def test_confirmed_call_cancellation_is_participant_only_upcoming_and_notifies(agent_db):
+    sessions, ids = agent_db
+    requester, requester_headers = client_for(ids["actor"])
+    action = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi"}).json()["pending_action"]
+    requester.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=requester_headers, json={"approved": True})
+    proposal = requester.get("/api/v1/agent/call-proposals?direction=outgoing", headers=requester_headers).json()[0]
+    recipient, recipient_headers = client_for(ids["target"])
+    not_confirmed = requester.post(f"/api/v1/agent/call-proposals/{proposal['id']}/cancel", headers=requester_headers)
+    assert not_confirmed.status_code == 409
+    recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "accept"})
+    with sessions() as db:
+        outsider = models.Member(family_id=ids["family"], display_name="Sita")
+        db.add(outsider)
+        db.commit()
+        outsider_id = outsider.id
+    outsider_client, outsider_headers = client_for(outsider_id)
+    unauthorized = outsider_client.post(f"/api/v1/agent/call-proposals/{proposal['id']}/cancel", headers=outsider_headers)
+    assert unauthorized.status_code == 403
+    cancelled = recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/cancel", headers=recipient_headers)
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    duplicate = requester.post(f"/api/v1/agent/call-proposals/{proposal['id']}/cancel", headers=requester_headers)
+    assert duplicate.status_code == 409
+    with sessions() as db:
+        notice = db.scalar(select(models.Notification).where(models.Notification.member_id == ids["actor"], models.Notification.content.contains("cancelled")))
+        assert notice is not None and "cancelled" in notice.content
+
+
+def test_past_confirmed_call_cannot_be_cancelled(agent_db):
+    sessions, ids = agent_db
+    requester, requester_headers = client_for(ids["actor"])
+    action = requester.post("/api/v1/agent/interactions", headers=requester_headers, json={"message": "call Ravi"}).json()["pending_action"]
+    requester.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=requester_headers, json={"approved": True})
+    proposal = requester.get("/api/v1/agent/call-proposals?direction=outgoing", headers=requester_headers).json()[0]
+    recipient, recipient_headers = client_for(ids["target"])
+    recipient.post(f"/api/v1/agent/call-proposals/{proposal['id']}/response", headers=recipient_headers, json={"response": "accept"})
+    with sessions() as db:
+        call = db.get(models.CallProposal, uuid.UUID(proposal["id"]))
+        call.proposed_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    cancelled = requester.post(f"/api/v1/agent/call-proposals/{proposal['id']}/cancel", headers=requester_headers)
+    assert cancelled.status_code == 409
+
+
+def test_revised_time_endpoint_shares_paid_agent_rate_limit_across_proposals(agent_db):
+    client = TestClient(app)
+    first_id = uuid.uuid4()
+    second_id = uuid.uuid4()
+    for _ in range(20):
+        response = client.post(f"/api/v1/agent/call-proposals/{first_id}/reschedule", json={"message": "call Ravi"})
+        assert response.status_code == 401
+    blocked = client.post(f"/api/v1/agent/call-proposals/{second_id}/reschedule", json={"message": "call Ravi"})
+    assert blocked.status_code == 429
 
 
 def test_already_active_invitation_is_not_proposed_twice(agent_db):
@@ -427,6 +606,26 @@ def test_interval_intersection_handles_multiple_intervals_and_past_slots():
 def test_ambiguous_preference_asks_for_clarification():
     from zoneinfo import ZoneInfo
     resolved = resolve_time_preference("tomorrow maybe evening", now=datetime.now(timezone.utc), family_timezone=ZoneInfo("Asia/Kolkata"))
+    assert resolved.ambiguous
+
+
+def test_exact_date_time_with_family_timezone_from_live_intent_is_accepted():
+    from zoneinfo import ZoneInfo
+    resolved = resolve_time_preference(
+        "2026-12-27 at 18:30 Asia/Kolkata",
+        now=datetime(2026, 12, 26, 10, 46, tzinfo=timezone.utc),
+        family_timezone=ZoneInfo("Asia/Kolkata"),
+    )
+    assert (resolved.day, resolved.exact_minute, resolved.ambiguous) == (datetime(2026, 12, 27).date(), 18 * 60 + 30, False)
+
+
+def test_unknown_or_unresolved_timezone_does_not_guess():
+    from zoneinfo import ZoneInfo
+    resolved = resolve_time_preference(
+        "2026-12-27 at 18:30 Mars/Olympus",
+        now=datetime(2026, 12, 26, 10, 46, tzinfo=timezone.utc),
+        family_timezone=ZoneInfo("Asia/Kolkata"),
+    )
     assert resolved.ambiguous
 
 

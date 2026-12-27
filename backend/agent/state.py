@@ -17,5 +17,6 @@ class AgentState(TypedDict, total=False):
     intent_result: IntentResult
     response_text: str
     pending_action: dict[str, Any] | None
+    schedule_draft: dict[str, Any] | None
     trace: list[TraceStep]
     error: str | None

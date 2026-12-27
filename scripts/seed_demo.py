@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from backend.db import SessionLocal
-from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, UpdateStatus
+from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, SchedulingMode, UpdateStatus
 
 
 def seed() -> None:
@@ -24,6 +24,8 @@ def seed() -> None:
                 db.add(member)
                 db.flush()
             members[name] = member
+            if db.get(MemberSchedulingPreference, member.id) is None:
+                db.add(MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata"))
 
         if db.scalar(select(FamilyUpdate.id).where(FamilyUpdate.family_id == family.id).limit(1)) is None:
             db.add_all([

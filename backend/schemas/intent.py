@@ -1,3 +1,4 @@
+from datetime import date, time
 from enum import Enum
 from pydantic import BaseModel, Field, field_validator
 
@@ -23,7 +24,12 @@ class CallRequest(BaseModel):
 
 
 class AvailabilityUpdate(BaseModel):
-    time_reference: str
+    time_reference: str = ""
+    start_date: date | None = None
+    start_time: time | None = None
+    end_time: time | None = None
+    recurrence_weekdays: list[int] | None = None
+    all_day: bool = False
 
 
 class IntentResult(BaseModel):

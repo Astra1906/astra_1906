@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.agent.tools import CommonAvailabilityArgs, FamilyToolbox
-from backend.models import AvailabilitySlot, CallProposal, FamilyEvent, FamilyUpdate, Member, NotificationPreference, ProactiveSuggestion, ProposalStatus, SuggestionStatus, SuggestionTrigger, UpdateStatus
+from backend.models import CallProposal, FamilyEvent, FamilyUpdate, Member, NotificationPreference, ProactiveSuggestion, ProposalStatus, SuggestionStatus, SuggestionTrigger, UpdateStatus
 from backend.services.llm_service import LLMService
 
 logger = logging.getLogger(__name__)
@@ -150,8 +150,7 @@ class ProactiveService:
             target = self.db.get(Member, target_id)
             if target and target.active:
                 opportunities.append(Opportunity(SuggestionTrigger.PENDING_CALL, target.id, None, None, proposal.id, proposal.proposed_at, {"member": member.display_name, "relative": target.display_name, "call_status": proposal.status.value, "proposed_at": proposal.proposed_at.isoformat() if proposal.proposed_at else None}))
-        availability = self.db.scalars(select(AvailabilitySlot).where(AvailabilitySlot.family_id == family_id, AvailabilitySlot.member_id != member.id, AvailabilitySlot.confirmed.is_(True))).all()
-        targets = {slot.member_id for slot in availability}
+        targets = {item.id for item in self.db.scalars(select(Member).where(Member.family_id == family_id, Member.active.is_(True), Member.id != member.id)).all()}
         actor_box = FamilyToolbox(self.db, actor=member)
         for target_id in targets:
             target = self.db.get(Member, target_id)

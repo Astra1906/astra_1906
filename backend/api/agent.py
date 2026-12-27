@@ -11,14 +11,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from backend.agent.approvals import decide_agent_action, respond_to_proposal
+from backend.agent.approvals import cancel_confirmed_proposal, decide_agent_action, respond_to_proposal
 from backend.agent.service import AgentService
 from backend.api.dependencies import get_voice_service
 from backend.api.family import member_dep
 from backend.api.voice import ALLOWED_AUDIO_TYPES, ALLOWED_EXTENSIONS, CHUNK_SIZE, MAX_UPLOAD_BYTES
 from backend.languages import get_language
 from backend.db import get_db
-from backend.models import CallProposal, Member, Notification
+from backend.models import CallProposal, Member, Notification, ProposalStatus
 from backend.schemas.agent import ActionDecision, AgentInteractionRequest, AgentInteractionResponse, AgentVoiceResponse, CallProposalOut, NotificationOut, ProposalResponseRequest
 from backend.services.voice_service import VoiceService
 
@@ -106,6 +106,27 @@ def list_call_proposals(direction: Literal["incoming", "outgoing"] = Query("inco
 @router.post("/call-proposals/{proposal_id}/response", response_model=CallProposalOut)
 def call_proposal_response(proposal_id: uuid.UUID, payload: ProposalResponseRequest, actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
     return respond_to_proposal(db, actor=actor, proposal_id=proposal_id, response=payload.response.value)
+
+
+@router.post("/call-proposals/{proposal_id}/reschedule", response_model=AgentInteractionResponse)
+def propose_revised_call_time(proposal_id: uuid.UUID, payload: AgentInteractionRequest, actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
+    proposal = db.scalar(select(CallProposal).where(CallProposal.id == proposal_id))
+    if proposal is None or proposal.family_id != actor.family_id:
+        raise HTTPException(status_code=404, detail="Call proposal was not found")
+    if actor.id not in (proposal.requester_id, proposal.target_id):
+        raise HTTPException(status_code=403, detail="Only a call participant can suggest another time")
+    if proposal.status != ProposalStatus.RESCHEDULE_REQUESTED:
+        raise HTTPException(status_code=409, detail="This invitation is not awaiting a revised time")
+    try:
+        return AgentService(db, actor, reschedule_of_id=proposal.id).run(payload.message)
+    except Exception as exc:
+        logger.exception("Call reschedule interaction failed")
+        raise HTTPException(status_code=502, detail="The revised call time could not be prepared") from exc
+
+
+@router.post("/call-proposals/{proposal_id}/cancel", response_model=CallProposalOut)
+def cancel_call(proposal_id: uuid.UUID, actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
+    return cancel_confirmed_proposal(db, actor=actor, proposal_id=proposal_id)
 
 
 @router.get("/notifications", response_model=list[NotificationOut])

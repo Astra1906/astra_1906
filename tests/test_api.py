@@ -7,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.api.dependencies import get_intent_service, get_voice_service
+from backend.api.family import member_dep
 from backend.db import Base, get_db
 from backend.main import app
 
@@ -59,6 +60,9 @@ def test_health_and_languages():
 
 def test_intent_uses_service_override():
     app.dependency_overrides[get_intent_service] = lambda: FakeIntentService()
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
     try:
         with TestClient(app) as client:
             response = client.post("/api/v1/intent", json={"message": "hello"})
@@ -72,6 +76,9 @@ def test_voice_returns_private_audio_and_cleans_files(tmp_path):
     output_path = tmp_path / "generated.wav"
     fake_service = FakeVoiceService(output_path)
     app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
     try:
         with TestClient(app) as client:
             response = client.post("/api/v1/voice", files={"file": ("clip.wav", b"fake-audio", "audio/wav")}, data={"language_code": "hi-IN", "speaker": "simran_hi_conversation"})
@@ -84,13 +91,20 @@ def test_voice_returns_private_audio_and_cleans_files(tmp_path):
 
 
 def test_voice_rejects_unsupported_audio():
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
     with TestClient(app) as client:
         response = client.post("/api/v1/voice", files={"file": ("clip.txt", b"text", "text/plain")})
     assert response.status_code == 415
+    app.dependency_overrides.clear()
 
 
 def test_voice_enforces_size_limit(tmp_path):
     app.dependency_overrides[get_voice_service] = lambda: FakeVoiceService(tmp_path / "generated.wav")
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
     try:
         with TestClient(app) as client:
             response = client.post("/api/v1/voice", files={"file": ("clip.wav", b"x" * (15 * 1024 * 1024 + 1), "audio/wav")})

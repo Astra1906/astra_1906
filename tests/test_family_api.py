@@ -49,6 +49,8 @@ def test_models_include_required_tables_and_foreign_keys():
         "family_circles", "members", "family_updates", "family_events", "availability_slots",
         "call_proposals", "pending_agent_actions", "reminders", "notifications",
         "notification_preferences", "proactive_suggestions", "language_verifications",
+        "users", "family_invitations", "demo_sessions",
+        "member_scheduling_preferences", "busy_intervals",
     }
     assert models.FamilyUpdate.__table__.c.author_id.foreign_keys
     assert models.AvailabilitySlot.__table__.c.member_id.foreign_keys

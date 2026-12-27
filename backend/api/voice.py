@@ -11,6 +11,8 @@ from starlette.concurrency import run_in_threadpool
 from backend.api.dependencies import get_voice_service
 from backend.languages import get_language
 from backend.services.voice_service import VoiceService
+from backend.api.family import member_dep
+from backend.models import Member
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["voice"])
@@ -38,6 +40,7 @@ async def process_voice(
     file: UploadFile = File(...),
     language_code: str = Form("hi-IN"),
     speaker: str | None = Form(None),
+    actor: Member = Depends(member_dep),
     service: VoiceService = Depends(get_voice_service),
 ) -> VoiceResponse:
     media_type = (file.content_type or "").lower()

@@ -19,7 +19,8 @@ INTENT DEFINITIONS:
    contact or arrange a call with someone.
 
 3. update_availability:
-   The user provides their available or busy times.
+   The user describes a busy interval. Extract dates and local wall times when explicit.
+   A weekly schedule must include selected weekday numbers (Monday=0 through Sunday=6).
 
 4. request_briefing:
    The user requests a general summary of recent
@@ -41,6 +42,17 @@ IMPORTANT DISTINCTIONS:
 - A message can contain multiple independent intents.
 - If a family event is explicitly shared, include
   share_update.
+
+BUSY-TIME EXTRACTION EXAMPLES:
+
+- "I am busy tomorrow from 2 PM to 4 PM" means one busy interval,
+  start_time 14:00 and end_time 16:00. Preserve "tomorrow" in time_reference.
+- "I have college every weekday from 9 AM to 4 PM" means
+  recurrence_weekdays [0, 1, 2, 3, 4], start_time 09:00, end_time 16:00.
+- "Kal meri class 10 se 4 baje tak hai" is a busy interval from 10:00 to 16:00.
+- "उद्या सकाळी नऊ ते बारा मी व्यस्त आहे" is a busy interval from 09:00 to 12:00.
+- Never infer a missing date or either endpoint. Leave unknown fields null.
+- These are proposals for review; extraction never authorizes a schedule write.
 
 EXAMPLES:
 
@@ -90,11 +102,8 @@ Return this JSON structure:
             "preferred_time": null
         }
     ],
-    "availability": [
-        {
-            "time_reference": ""
-        }
-    ]
+    "availability": [{"time_reference": "", "start_date": null, "start_time": null,
+      "end_time": null, "recurrence_weekdays": null, "all_day": false}]
 }
 The intents list must NEVER be empty.
 

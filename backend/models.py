@@ -1,8 +1,8 @@
 import enum
 import uuid
-from datetime import datetime, time
+from datetime import date, datetime, time
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, String, Text, Time, UniqueConstraint, Uuid, func, text
+from sqlalchemy import JSON, Boolean, CheckConstraint, Date, DateTime, Enum, ForeignKey, Index, String, Text, Time, UniqueConstraint, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.db import Base
@@ -23,6 +23,12 @@ class MemberRole(str, enum.Enum):
     MEMBER = "member"
 
 
+class SchedulingMode(str, enum.Enum):
+    UNCONFIGURED = "unconfigured"
+    LEGACY_EXPLICIT = "legacy_explicit"
+    BUSY_TIME = "busy_time"
+
+
 class UpdateStatus(str, enum.Enum):
     PROPOSED = "proposed"
     APPROVED = "approved"
@@ -33,6 +39,8 @@ class ProposalStatus(str, enum.Enum):
     CONFIRMED = "confirmed"
     DECLINED = "declined"
     RESCHEDULE_REQUESTED = "reschedule_requested"
+    SUPERSEDED = "superseded"
+    CANCELLED = "cancelled"
 
 
 class AgentActionStatus(str, enum.Enum):
@@ -81,17 +89,97 @@ class FamilyCircle(Base):
     events: Mapped[list["FamilyEvent"]] = relationship(back_populates="family", cascade="all, delete-orphan")
 
 
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (Index("ix_users_email", "email", unique=True),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    member: Mapped["Member | None"] = relationship(back_populates="user", uselist=False)
+
+
 class Member(Base):
     __tablename__ = "members"
-    __table_args__ = (UniqueConstraint("family_id", "display_name"), Index("ix_members_family_id", "family_id"))
+    __table_args__ = (UniqueConstraint("family_id", "display_name"), Index("ix_members_family_id", "family_id"), Index("ix_members_user_id", "user_id", unique=True))
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     role: Mapped[MemberRole] = mapped_column(enum_type(MemberRole), default=MemberRole.MEMBER, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     family: Mapped[FamilyCircle] = relationship(back_populates="members")
+    user: Mapped[User | None] = relationship(back_populates="member")
+
+
+class MemberSchedulingPreference(Base):
+    __tablename__ = "member_scheduling_preferences"
+    __table_args__ = (
+        Index("ix_scheduling_preferences_family", "family_id"),
+    )
+
+    member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), primary_key=True)
+    family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
+    mode: Mapped[SchedulingMode] = mapped_column(enum_type(SchedulingMode), default=SchedulingMode.UNCONFIGURED, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    preferred_call_start: Mapped[time] = mapped_column(Time(), default=time(8), nullable=False)
+    preferred_call_end: Mapped[time] = mapped_column(Time(), default=time(22), nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class BusyInterval(Base):
+    __tablename__ = "busy_intervals"
+    __table_args__ = (
+        Index("ix_busy_intervals_member_time", "family_id", "member_id", "starts_at", "ends_at"),
+        CheckConstraint("ends_at > starts_at", name="ck_busy_interval_time_order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
+    member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recurrence_weekdays: Mapped[list[int] | None] = mapped_column(JSON)
+    recurrence_until: Mapped[date | None] = mapped_column(Date())
+    all_day: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class FamilyInvitation(Base):
+    __tablename__ = "family_invitations"
+    __table_args__ = (
+        Index("ix_family_invitations_family", "family_id", "expires_at"),
+        CheckConstraint("max_uses >= 1 AND max_uses <= 20 AND uses >= 0 AND uses <= max_uses", name="ck_invitation_uses"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    created_by_member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    max_uses: Mapped[int] = mapped_column(default=1, nullable=False)
+    uses: Mapped[int] = mapped_column(default=0, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class DemoSession(Base):
+    __tablename__ = "demo_sessions"
+    __table_args__ = (Index("ix_demo_sessions_expiry", "expires_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
+    current_member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class FamilyUpdate(Base):
@@ -152,6 +240,7 @@ class CallProposal(Base):
     family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
     requester_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
     target_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    reschedule_of_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("call_proposals.id", ondelete="SET NULL"))
     proposed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[ProposalStatus] = mapped_column(enum_type(ProposalStatus), default=ProposalStatus.PROPOSED, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -165,6 +254,7 @@ class PendingAgentAction(Base):
     family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
     requester_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
     target_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    reschedule_of_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("call_proposals.id", ondelete="CASCADE"))
     proposed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     duration_minutes: Mapped[int] = mapped_column(default=15, nullable=False)
     conversation_starter: Mapped[str | None] = mapped_column(String(500))

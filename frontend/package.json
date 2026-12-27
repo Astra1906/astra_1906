@@ -1,0 +1,27 @@
+{
+  "name": "gharconnect-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host localhost",
+    "check": "tsc -b",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host localhost"
+  },
+  "dependencies": {
+    "lucide-react": "0.468.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "4.7.0",
+    "autoprefixer": "10.7.1",
+    "postcss": "8.5.15",
+    "tailwindcss": "3.4.19",
+    "typescript": "5.6.3",
+    "vite": "6.4.6"
+  }
+}

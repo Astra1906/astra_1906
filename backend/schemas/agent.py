@@ -13,6 +13,7 @@ class AgentInteractionResponse(BaseModel):
     response_text: str
     intents: dict | None
     pending_action: dict | None = None
+    schedule_draft: dict | None = None
     trace: list[dict]
 
 
@@ -40,6 +41,7 @@ class CallProposalOut(BaseModel):
     id: uuid.UUID
     requester_id: uuid.UUID
     target_id: uuid.UUID
+    reschedule_of_id: uuid.UUID | None = None
     proposed_at: datetime | None
     duration_minutes: int = 15
     status: str

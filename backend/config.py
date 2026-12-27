@@ -12,12 +12,25 @@ SARVAM_STT_MODEL = "saaras:v4"
 SARVAM_TTS_MODEL = "bulbul:v4-flash"
 
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "")
+AUTH_TOKEN_TTL_MINUTES = int(os.getenv("AUTH_TOKEN_TTL_MINUTES", "60"))
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql+psycopg://gharconnect:gharconnect_dev@localhost:5432/gharconnect"
 )
 DEMO_IDENTITY_ENABLED = os.getenv("DEMO_IDENTITY_ENABLED", "false").lower() == "true"
+DEMO_SESSIONS_ENABLED = os.getenv("DEMO_SESSIONS_ENABLED", "false").lower() == "true"
+DEMO_SESSION_TTL_HOURS = int(os.getenv("DEMO_SESSION_TTL_HOURS", "4"))
+MAX_ACTIVE_DEMO_SESSIONS = int(os.getenv("MAX_ACTIVE_DEMO_SESSIONS", "50"))
 FAMILY_TIMEZONE = os.getenv("FAMILY_TIMEZONE", "Asia/Kolkata")
 PROACTIVE_EVALUATION_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_EVALUATION_INTERVAL_SECONDS", "3600"))
+
+if not 1 <= AUTH_TOKEN_TTL_MINUTES <= 1440:
+    raise ValueError("AUTH_TOKEN_TTL_MINUTES must be between 1 and 1440")
+if not 1 <= DEMO_SESSION_TTL_HOURS <= 24:
+    raise ValueError("DEMO_SESSION_TTL_HOURS must be between 1 and 24")
+if not 1 <= MAX_ACTIVE_DEMO_SESSIONS <= 1000:
+    raise ValueError("MAX_ACTIVE_DEMO_SESSIONS must be between 1 and 1000")
 
 
 def _minutes(value: str) -> int:

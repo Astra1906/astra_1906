@@ -4,41 +4,48 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from backend.config import DEMO_IDENTITY_ENABLED
+from backend.config import APP_ENV, DEMO_IDENTITY_ENABLED
 from backend.db import get_db
-from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, UpdateStatus
+from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, SchedulingMode, UpdateStatus
 from backend.schemas.family import AvailabilityConfirmation, AvailabilityOut, CircleOut, DemoFamilyCreate, EventOut, MemberCreate, MemberOut, UpdateConfirmation, UpdateOut
+from backend.api.identity import resolve_member
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/family", tags=["family"])
 
 
-def current_member(db: Session, x_demo_member_id: str | None) -> Member:
-    if not DEMO_IDENTITY_ENABLED:
-        raise HTTPException(status_code=401, detail="Local demo identity is disabled")
-    try:
-        member_id = uuid.UUID(x_demo_member_id or "")
-    except ValueError:
-        raise HTTPException(status_code=401, detail="A valid X-Demo-Member-ID is required")
-    member = db.get(Member, member_id)
-    if member is None or not member.active:
-        raise HTTPException(status_code=401, detail="Demo identity is not available")
-    return member
+def current_member(db: Session, authorization: str | None, x_demo_member_id: str | None) -> Member:
+    if authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise HTTPException(status_code=401, detail="A valid bearer token is required", headers={"WWW-Authenticate": "Bearer"})
+        return resolve_member(db, token.strip())
+    if x_demo_member_id and DEMO_IDENTITY_ENABLED and APP_ENV == "development":
+        try:
+            member_id = uuid.UUID(x_demo_member_id)
+        except ValueError:
+            raise HTTPException(status_code=401, detail="A valid demo identity is required")
+        member = db.get(Member, member_id)
+        if member is not None and member.active:
+            return member
+    raise HTTPException(status_code=401, detail="Authentication is required", headers={"WWW-Authenticate": "Bearer"})
 
 
-def member_dep(db: Session = Depends(get_db), x_demo_member_id: str | None = Header(default=None)) -> Member:
-    return current_member(db, x_demo_member_id)
+def member_dep(db: Session = Depends(get_db), authorization: str | None = Header(default=None), x_demo_member_id: str | None = Header(default=None)) -> Member:
+    return current_member(db, authorization, x_demo_member_id)
 
 
 @router.post("/demo", status_code=201)
 def create_demo_family(payload: DemoFamilyCreate, db: Session = Depends(get_db)):
-    if not DEMO_IDENTITY_ENABLED:
+    if not DEMO_IDENTITY_ENABLED or APP_ENV != "development":
         raise HTTPException(status_code=404, detail="Demo family creation is disabled")
     family = FamilyCircle(name=payload.family_name.strip())
     db.add(family)
     db.flush()
     member = Member(family_id=family.id, display_name=payload.member_name.strip(), role=MemberRole.ADMIN)
     db.add(member)
+    db.flush()
+    db.add(MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata"))
     db.commit()
     db.refresh(family)
     db.refresh(member)
