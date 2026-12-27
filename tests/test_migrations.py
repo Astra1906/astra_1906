@@ -12,3 +12,4 @@ def test_all_alembic_revision_ids_fit_version_num_column():
 
     assert revisions
     assert all(len(revision.revision) <= 32 for revision in revisions)
+    assert revisions[0].revision == "0010_public_ai_budget"

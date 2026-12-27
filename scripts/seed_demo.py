@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from backend.db import SessionLocal
 from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, SchedulingMode, UpdateStatus
+from backend.scheduling_preferences import initialize_member_schedule
 
 
 def seed() -> None:
@@ -25,7 +26,11 @@ def seed() -> None:
                 db.flush()
             members[name] = member
             if db.get(MemberSchedulingPreference, member.id) is None:
-                db.add(MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata"))
+                has_confirmed_legacy_time = db.scalar(select(AvailabilitySlot.id).where(AvailabilitySlot.family_id == family.id, AvailabilitySlot.member_id == member.id, AvailabilitySlot.confirmed.is_(True)).limit(1)) is not None
+                if has_confirmed_legacy_time:
+                    db.add(MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata"))
+                else:
+                    initialize_member_schedule(db, member)
 
         if db.scalar(select(FamilyUpdate.id).where(FamilyUpdate.family_id == family.id).limit(1)) is None:
             db.add_all([
@@ -36,13 +41,6 @@ def seed() -> None:
             db.add_all([
                 FamilyEvent(family_id=family.id, title="Mira's music recital", starts_at=now + timedelta(days=2)),
                 FamilyEvent(family_id=family.id, title="Family lunch", starts_at=now + timedelta(days=4)),
-            ])
-        if db.scalar(select(AvailabilitySlot.id).where(AvailabilitySlot.family_id == family.id).limit(1)) is None:
-            start = (now + timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
-            db.add_all([
-                AvailabilitySlot(family_id=family.id, member_id=members["Asha"].id, starts_at=start, ends_at=start + timedelta(hours=2), confirmed=True),
-                AvailabilitySlot(family_id=family.id, member_id=members["Ravi"].id, starts_at=start + timedelta(hours=1), ends_at=start + timedelta(hours=3), confirmed=True),
-                AvailabilitySlot(family_id=family.id, member_id=members["Mira"].id, starts_at=start + timedelta(minutes=90), ends_at=start + timedelta(hours=2, minutes=30), confirmed=True),
             ])
         db.commit()
         print(f"Demo family ready: {family.id}")

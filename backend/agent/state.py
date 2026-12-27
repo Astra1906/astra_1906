@@ -18,5 +18,9 @@ class AgentState(TypedDict, total=False):
     response_text: str
     pending_action: dict[str, Any] | None
     schedule_draft: dict[str, Any] | None
+    commitment_draft: dict[str, Any] | None
+    commitment_items: list[dict[str, Any]]
+    completion_candidates: list[dict[str, Any]]
+    classification: dict[str, Any] | None
     trace: list[TraceStep]
     error: str | None

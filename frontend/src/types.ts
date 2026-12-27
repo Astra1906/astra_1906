@@ -49,7 +49,7 @@ export type AvailabilitySlot = {
   ends_at: string
   confirmed: boolean
 }
-export type SchedulingPreference = { mode: 'unconfigured' | 'legacy_explicit' | 'busy_time'; timezone: string; preferred_call_start: string; preferred_call_end: string; confirmed_at: string | null }
+export type SchedulingPreference = { mode: 'unconfigured' | 'legacy_explicit' | 'busy_time'; timezone: string; preferred_call_start: string; preferred_call_end: string; availability_enabled: boolean; confirmed_at: string | null }
 export type BusyInterval = { id: string; starts_at: string; ends_at: string; timezone: string; recurrence_weekdays: number[] | null; recurrence_until: string | null; all_day: boolean }
 export type ScheduleDay = { date: string; busy: Array<{ starts_at: string; ends_at: string; label?: string }>; potential_free: Array<{ starts_at: string; ends_at: string }> }
 export type ScheduleWeek = { mode: SchedulingPreference['mode']; timezone: string; preferred_call_start: string; preferred_call_end: string; days: ScheduleDay[] }
@@ -67,6 +67,10 @@ export type AgentResult = {
   intents: { intents?: string[]; call_requests?: Array<{ target: string | null; preferred_time: string | null }> } | null
   pending_action: PendingAction | null
   schedule_draft?: { start_date?: string | null; start_time?: string | null; end_time?: string | null; recurrence_weekdays?: number[] | null; all_day?: boolean; timezone?: string } | null
+  commitment_draft?: { description: string; target_name?: string | null; target_resolution?: 'resolved' | 'unknown' | 'ambiguous' | 'selection_required'; target_candidates?: Array<{ id: string; display_name: string }>; source_event_title?: string | null; due_at?: string | null; event_offset_minutes?: number | null; time_reference?: string | null; classification?: { classification: string; probability: number; source: 'sarvam_prism' | 'validated_fallback' } } | null
+  completion_candidates?: Array<{ id: string; description: string }>
+  commitment_items?: Array<{ id: string; description: string; status: string; due_at: string | null; target_id: string | null }>
+  classification?: { classification: string; probability: number; source: 'sarvam_prism' | 'validated_fallback' } | null
   trace: Array<{ node: string; status: string; detail: string }>
   transcript?: string
   response_audio_base64?: string
@@ -92,9 +96,29 @@ export type Suggestion = {
   source_update_id: string | null
   source_event_id: string | null
   source_call_proposal_id: string | null
+  source_commitment_id?: string | null
   proposed_at: string | null
   status: string
   created_at: string
+}
+export type FamilyCommitment = {
+  id: string
+  owner_id: string
+  owner_name: string
+  target_id: string | null
+  target_name: string | null
+  description: string
+  source_update_id: string | null
+  source_event_id: string | null
+  source_event_title: string | null
+  source_context: string | null
+  due_at: string | null
+  event_offset_minutes: number | null
+  status: 'pending' | 'fulfilled' | 'dismissed'
+  created_at: string
+  completed_at: string | null
+  is_due: boolean
+  is_overdue: boolean
 }
 export type BriefingLine = { text: string; source_ids: string[] }
 export type Briefing = {

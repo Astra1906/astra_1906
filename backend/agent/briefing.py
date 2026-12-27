@@ -17,6 +17,7 @@ from backend.services.llm_service import LLMService
 from backend.services.tts_service import TTSService
 
 logger = logging.getLogger(__name__)
+from backend.observability import log_failure
 
 BRIEFING_PROMPT = """Create a short personalised family briefing in the requested language. Use only supplied approved family updates and events. Return JSON with `lines` and `conversation_starters`; each item has `text` and `source_ids` containing one or more exact supplied UUIDs. Do not add other keys or IDs. Do not infer feelings, medical facts, or relationships. Conversation starters must be questions grounded in a cited update or event."""
 
@@ -65,7 +66,7 @@ class BriefingService:
                 lines = [BriefingLine.model_validate(item) for item in data.get("lines", []) if item.get("source_ids") and all(str(source_id) in allowed for source_id in item["source_ids"])]
                 starters = [BriefingLine.model_validate(item) for item in data.get("conversation_starters", []) if item.get("source_ids") and all(str(source_id) in allowed for source_id in item["source_ids"])]
             except Exception:
-                logger.exception("Briefing response validation failed; using source excerpts")
+                log_failure(logger, "Briefing response validation failed; using source excerpts")
                 lines = []
                 starters = []
             if not lines:

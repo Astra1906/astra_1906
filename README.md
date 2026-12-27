@@ -1,6 +1,6 @@
-﻿# GharConnect API
+﻿# Dor API
 
-GharConnect is a local development API for multilingual family voice interaction. It uses Sarvam 105B, Saaras v4 and Bulbul v4 Flash through the existing service layer.
+Dor is a local development API for multilingual family voice interaction. It uses Sarvam 105B, Saaras v4 and Bulbul v4 Flash through the existing service layer.
 
 ## Local setup
 
@@ -126,7 +126,7 @@ Family endpoints derive the family scope from the demo member record, never from
 - `GET /api/v1/family/availability` lists confirmed slots.
 - `POST /api/v1/family/availability/confirm` explicitly stores the signed, timezone-aware `starts_at` and `ends_at` for the current member.
 
-Busy-time scheduling is additive. Apply migration `0007_busy_schedule` with `alembic upgrade head`. Existing accounts retain `legacy_explicit` mode and their confirmed free windows are not reinterpreted. New members start `unconfigured`, where no open time is used for matching. The member explicitly activates the new model with `PUT /api/v1/family/scheduling/preferences/confirm` and `{"timezone":"Asia/Kolkata","preferred_call_start":"08:00","preferred_call_end":"22:00"}`.
+Busy-time scheduling is the default for new family members. Apply migration `0009_busy_time_defaults` with `alembic upgrade head`; it backfills members that were unconfigured, preserves confirmed legacy free slots and leaves customized preferences unchanged. New members use 08:00–22:00 calling hours in their validated device timezone, falling back to `FAMILY_TIMEZONE`. Unblocked time is potential availability, and call proposals still require requester approval and recipient acceptance. Members can change these settings or pause potential availability from My Time with `PUT /api/v1/family/scheduling/preferences/confirm`, for example `{"timezone":"Asia/Kolkata","preferred_call_start":"08:00","preferred_call_end":"22:00","availability_enabled":true}`.
 
 - `GET /api/v1/family/scheduling/preferences` reads the current member's mode and calling hours.
 - `PUT /api/v1/family/scheduling/preferences/confirm` confirms the member's timezone and preferred hours.
@@ -163,3 +163,110 @@ The raw `X-Demo-Member-ID` selector and `POST /api/v1/family/demo` are accepted 
 Per-IP ceilings per 60 seconds are: intent 20, text agent 20, revised-time agent requests 20, voice 4, agent voice 4, briefing 8, audio briefing 3, proactive evaluation 3, login 10, registration 6 and demo-session creation 8. Family/invitation operations also have request ceilings. The voice upload ceiling remains 15 MiB; input text is bounded by request schemas. The limiter is intentionally in-process and bounded: run one API worker behind a trusted proxy for the hackathon deployment. Multi-worker/distributed quota enforcement, email verification, password reset, refresh/revocation and account recovery are not included.
 
 Run mocked tests with `pytest tests -p no:cacheprovider --basetemp=.pytest_work\basetemp`.
+
+## Little Promises
+
+`FamilyCommitment` stores a family-scoped follow-up with its authenticated owner, optional family member target, approved update or family event source, optional due time, and pending/fulfilled/dismissed status. `POST /api/v1/agent/interactions` can return a `commitment_draft`; it is only a proposal. The user must explicitly confirm it through `POST /api/v1/commitments/confirm`. Agent extraction and optional Prism classification never write commitment records. `GET /api/v1/commitments` lists confirmed promises for the family circle; only the authenticated owner can fulfill, dismiss, or move a reminder.
+
+Commitment endpoints:
+
+- `GET /api/v1/commitments` lists confirmed family commitments.
+- `POST /api/v1/commitments/confirm` accepts `description` and optional `target_name`, `source_event_title`, `source_update_id`, timezone-aware `due_at`, or `event_offset_minutes`. A target is resolved from the authenticated member's family. Event-relative triggers require one uniquely verified family event.
+- `POST /api/v1/commitments/{id}/fulfilled` marks the owner's pending commitment fulfilled.
+- `POST /api/v1/commitments/{id}/dismiss` dismisses the owner's pending commitment.
+- `POST /api/v1/commitments/{id}/remind-later` accepts a future timezone-aware `due_at`.
+
+Migration `0008_little_promises` adds commitment history, the proactive suggestion source link, and persistent budget counters without touching existing family rows. Apply with `python -m alembic upgrade head`; do not use `create_all` against a deployed database. `SARVAM_PRISM_ENABLED` defaults to `false`. Setting it to `true` opts into a Sarvam Prism Decisions API request for eligible family-message classification; its probabilities are advisory and do not authorize writes. When disabled or unavailable, a clearly labeled deterministic validated fallback is returned. Proactive evaluation limits each member to two reserved suggestions per UTC day and reserves from a persistent global daily AI-request budget (default 25). Reservations are conservative: a failed generation still consumes a reserved slot/request for that UTC day. Deterministic suggestions do not spend the Sarvam AI request budget. The scheduler responds to SIGINT/SIGTERM between families and opportunities; an already-running synchronous provider request cannot be interrupted.
+
+## Production deployment: Vercel, Render, Neon
+
+Deployment files are `render.yaml`, `.python-version`, and `frontend/vercel.json`. Render is configured for Python 3.12.5, one Uvicorn worker, `0.0.0.0:$PORT`, `/health`, and manual deploys. No FFmpeg system package is required: this repository does not convert uploaded audio; it validates supported containers and sends them to Saaras. Private voice output remains in temporary files and is returned in authenticated responses; do not mount `outputs/` as static content.
+
+### 1. Create a Neon database
+
+Create a new Neon project/database for production in a region near the Render service. Do not import the local database, seed script output, test users, recordings, or family data. Copy a **pooled** connection URI for Render's runtime `DATABASE_URL` and an **unpooled/direct** URI for `MIGRATION_DATABASE_URL`. Both must use TLS, for example `sslmode=require`; the application rejects a production runtime URL without a PostgreSQL scheme and TLS. Preserve Neon-provided URL parameters such as `channel_binding=require`. Use a separate Neon project/branch for staging if desired.
+
+### 2. Configure and deploy the Render backend
+
+Create a Render Blueprint from this repository and select `render.yaml`, or create a Python Web Service with these exact values:
+
+| Setting | Value |
+| --- | --- |
+| Root directory | repository root |
+| Runtime | Python |
+| Python version | `3.12.5` (`.python-version`) |
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips='*'` |
+| Health check path | `/health` |
+| Instances/workers | one instance and one Uvicorn worker |
+
+Set the variables below in Render's Environment dashboard. Use the placeholder shapes in `deploy/render.env.example`; never commit actual values. Render generates `AUTH_JWT_SECRET` from the Blueprint, and startup refuses production secrets under 32 bytes. The two database variables are secret values. `FRONTEND_ORIGIN` must be one exact HTTPS origin without a path or trailing slash. Keep `DEMO_IDENTITY_ENABLED=false` and `PUBLIC_REGISTRATION_ENABLED=false`. Do not add a Render worker or scheduler service.
+
+`DATABASE_URL` is normalized from Neon/Render `postgres://` or `postgresql://` to SQLAlchemy's `postgresql+psycopg://`. Runtime uses psycopg 3 and SQLAlchemy 2. The separate direct migration URI avoids running Alembic through Neon transaction pooling.
+
+### 3. Apply production migrations explicitly
+
+Review the new revisions and take a Neon backup/branch before schema changes. From Render's Shell at the repository root, run:
+
+```sh
+python -m alembic current
+python -m alembic upgrade head
+python -m alembic current
+```
+
+Set `MIGRATION_DATABASE_URL` to Neon’s direct endpoint before running the commands. The expected head is `0010_public_ai_budget`. These migrations are additive to the existing schema; do not run `create_all`, `downgrade`, or any database reset command against production. Migrations are deliberately not run automatically at web process start.
+
+### 4. Deploy the Vercel frontend
+
+Create a Vercel project with `frontend/` as its Root Directory. Select Vite (or Other) and set:
+
+| Setting | Value |
+| --- | --- |
+| Install command | `npm ci` |
+| Build command | `npm run build` |
+| Output directory | `dist` |
+| `VITE_API_BASE_URL` | `https://<your-render-service>.onrender.com` |
+| `VITE_DEMO_ENABLED` | `true` for the judge demo |
+
+`frontend/vercel.json` falls back to `index.html` for client-side routes and refreshes. Vercel serves the UI over HTTPS, which is required for microphone access outside localhost. Only `VITE_` settings are bundled; never put Sarvam, JWT, or database credentials in Vercel environment variables. Redeploy after changing Vite variables because they are build-time values.
+
+### 5. Lock CORS and enable judge sessions
+
+Set Render `FRONTEND_ORIGIN` to the exact Vercel production origin (for example `https://dor.example.com`), not a wildcard and not a preview URL. Update the Render environment and restart/redeploy, then verify a browser preflight from the production site. Preview deployments are intentionally not allowed unless you explicitly add a separate preview backend/origin policy.
+
+After migrations and CORS are confirmed, set `DEMO_SESSIONS_ENABLED=true`, keep `DEMO_IDENTITY_ENABLED=false`, keep `PUBLIC_REGISTRATION_ENABLED=false`, and redeploy. Public judges receive isolated, expiring synthetic families and can switch personas within each session. `MAX_ACTIVE_DEMO_SESSIONS` bounds concurrent live sessions. Demo-session creation does not reset the shared AI allowance.
+
+### 6. Run a production smoke check
+
+Use the deployed API URL and production Vercel origin:
+
+```sh
+curl -i https://<your-render-service>.onrender.com/health
+curl -i -X OPTIONS https://<your-render-service>.onrender.com/api/v1/demo/sessions \
+  -H 'Origin: https://<your-vercel-domain>' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type'
+```
+
+Then create one demo session and retain its bearer token only in your local shell:
+
+```sh
+curl -sS -X POST https://<your-render-service>.onrender.com/api/v1/demo/sessions \
+  -H 'Content-Type: application/json' -d '{"timezone":"Asia/Kolkata"}'
+# Copy access_token from this synthetic response into DEMO_TOKEN in your shell.
+curl -sS https://<your-render-service>.onrender.com/api/v1/family/me \
+  -H "Authorization: Bearer $DEMO_TOKEN"
+curl -i -X DELETE https://<your-render-service>.onrender.com/api/v1/demo/sessions/current \
+  -H "Authorization: Bearer $DEMO_TOKEN"
+```
+
+Do not paste or log the bearer token. Persona switching uses `POST /api/v1/demo/sessions/switch` with a `member_id` from that session's synthetic `members` list. Do not call `/intent`, `/voice`, agent, or briefing routes in a smoke test unless you explicitly accept Sarvam usage: they reserve from the global daily request allowance and can incur charges. The UI/backend return HTTP 429 when the shared UTC-day budget is exhausted.
+
+### Production safeguards and remaining exposure
+
+- `PUBLIC_DAILY_AI_REQUEST_BUDGET` defaults to 250 reserved provider-request units per UTC day across all authenticated accounts and isolated demo sessions. Text/voice/briefing routes reserve conservative worst-case units before provider calls; proactive generation uses both its existing scheduler cap and this shared budget. Failed or interrupted requests remain charged so retries cannot bypass the ceiling. This budget is database-backed and survives demo-session creation, process restarts, and deployment.
+- Per-IP short-window throttles are still process-local, so keep one Render instance and one worker unless the limiter is moved to a shared store. The persistent AI cap remains global even if a process restarts.
+- Public registration is disabled in the Render Blueprint. Enabling it without email verification and bot protection exposes account/database resources to abuse. Judge sessions also have a bounded active-session count and expiring tokens, but there is no CAPTCHA/edge challenge yet; a determined bot can consume the shared demo AI allowance and temporarily deny service to judges. For a high-profile public launch, add a managed edge challenge or upstream per-IP/WAF policy before opening the link broadly.
+- The shared daily AI cap controls request volume, not exact Sarvam monetary cost, token count, or provider-side retries. Set a conservative limit and provider account spending limits. Alerting and distributed rate limiting are not included.
+- The proactive scheduler is not started by FastAPI. Leave it off for this deployment; only deploy/run the separate scheduler after an explicit operational decision.
+- Health check `/health` confirms the web process is responding; it does not probe Neon or Sarvam. Validate database readiness separately with Alembic and the synthetic smoke checks above.

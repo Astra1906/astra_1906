@@ -19,6 +19,7 @@ from backend.api.dependencies import get_voice_service
 from backend.db import Base, get_db
 from backend.main import app, rate_limiter
 from backend.schemas.intent import AvailabilityUpdate, CallRequest, Intent, IntentResult
+from backend.scheduling_preferences import initialize_member_schedule
 
 
 class FakeIntentService:
@@ -118,13 +119,35 @@ def test_no_overlapping_availability_creates_no_action(agent_db):
     with sessions() as db:
         db.execute(select(models.AvailabilitySlot))
         db.query(models.AvailabilitySlot).filter(models.AvailabilitySlot.member_id == ids["actor"]).update({"confirmed": False})
+        db.add(models.MemberSchedulingPreference(member_id=ids["actor"], family_id=ids["family"], mode=models.SchedulingMode.BUSY_TIME, timezone="Asia/Kolkata", availability_enabled=False, confirmed_at=datetime.now(timezone.utc)))
         db.commit()
     client, headers = client_for(ids["actor"])
     result = client.post("/api/v1/agent/interactions", headers=headers, json={"message": "call Ravi"}).json()
     assert result["pending_action"] is None
     assert "could not find" in result["response_text"]
+
+
+def test_new_busy_time_members_can_coordinate_without_manual_availability():
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    now = datetime(2026, 12, 27, 10, tzinfo=timezone.utc)
     with sessions() as db:
-        assert db.scalar(select(func.count()).select_from(models.PendingAgentAction)) == 0
+        family = models.FamilyCircle(name="Default time family"); db.add(family); db.flush()
+        actor = models.Member(family_id=family.id, display_name="Asha")
+        target = models.Member(family_id=family.id, display_name="Ravi")
+        db.add_all([actor, target]); db.flush()
+        initialize_member_schedule(db, actor, "Asia/Kolkata")
+        initialize_member_schedule(db, target, "Asia/Kolkata")
+        db.flush()
+        assert db.scalar(select(func.count()).select_from(models.AvailabilitySlot)) == 0
+        service = AgentService(db, actor, intent_service=FakeIntentService(), llm_service=FakeLLM(), now=now)
+        result = service.run("I would like to call Ravi")
+        assert result["pending_action"] is not None
+        assert result["pending_action"]["target_name"] == "Ravi"
+        assert db.scalar(select(func.count()).select_from(models.PendingAgentAction)) == 1
+    Base.metadata.drop_all(engine)
+    engine.dispose()
 
 
 def test_unsupported_relative_preference_requests_clarification_without_action(monkeypatch, agent_db):
@@ -215,7 +238,7 @@ def test_stale_availability_prevents_approval(agent_db):
     client, headers = client_for(ids["actor"])
     action = client.post("/api/v1/agent/interactions", headers=headers, json={"message": "call Ravi"}).json()["pending_action"]
     with sessions() as db:
-        db.query(models.AvailabilitySlot).filter(models.AvailabilitySlot.member_id == ids["target"]).update({"confirmed": False})
+        db.add(models.MemberSchedulingPreference(member_id=ids["target"], family_id=ids["family"], mode=models.SchedulingMode.BUSY_TIME, timezone="Asia/Kolkata", availability_enabled=False, confirmed_at=datetime.now(timezone.utc)))
         db.commit()
     response = client.post(f"/api/v1/agent/actions/{action['id']}/decision", headers=headers, json={"approved": True})
     assert response.status_code == 409
@@ -585,7 +608,7 @@ def test_voice_agent_returns_private_audio_and_cleans_temporary_files(monkeypatc
     app.dependency_overrides[get_voice_service] = lambda: FakeVoice()
     try:
         client, headers = client_for(ids["actor"])
-        response = client.post("/api/v1/agent/interactions/voice", headers=headers, files={"file": ("recording.wav", b"synthetic", "audio/wav")})
+        response = client.post("/api/v1/agent/interactions/voice", headers=headers, files={"file": ("recording.webm", b"\x1aE\xdf\xa3\x42\x86\x81\x01\x1f\x43\xb6\x75\x84\x81\x00\x00\xa3\x84\x81\x00\x00\x00", "audio/webm;codecs=opus")})
         assert response.status_code == 200
         assert response.json()["transcript"] == "call Ravi, private transcript"
         assert base64.b64decode(response.json()["response_audio_base64"]) == b"private-response-wav"

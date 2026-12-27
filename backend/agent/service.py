@@ -13,7 +13,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from backend.agent.state import AgentState, TraceStep
-from backend.agent.tools import FamilyToolbox, ReadMemoryArgs
+from backend.agent.tools import FamilyToolbox, ReadMemoryArgs, resolve_time_preference
 from backend.models import AgentActionStatus, AvailabilitySlot, CallProposal, FamilyEvent, FamilyUpdate, Member, Notification, NotificationStatus, PendingAgentAction, ProposalStatus, UpdateStatus
 from backend.config import FAMILY_TIMEZONE, SARVAM_API_KEY, SARVAM_LLM_MODEL
 from backend.schemas.intent import Intent, IntentResult
@@ -22,8 +22,11 @@ from backend.services.llm_service import LLMService
 from backend.services.busy_parser import parse_busy_request
 from backend.models import MemberSchedulingPreference
 from zoneinfo import ZoneInfo
+from backend.models import FamilyCommitment, CommitmentStatus
+from backend.services.prism_service import PrismService
 
 logger = logging.getLogger(__name__)
+from backend.observability import log_failure
 
 STARTER_PROMPT = """Write one short, warm conversation starter for a family call, grounded only in the supplied approved family updates and upcoming events. Do not invent facts. Do not mention or quote any user transcript. Return only the starter text; return an empty string if there is no suitable fact."""
 
@@ -73,11 +76,12 @@ def action_digest(*, family_id: uuid.UUID, requester_id: uuid.UUID, target_id: u
 class AgentService:
     """One bounded LangGraph turn; durable pending actions survive process restarts."""
 
-    def __init__(self, db: Session, actor: Member, *, intent_service=None, llm_service=None, now: datetime | None = None, reschedule_of_id: uuid.UUID | None = None):
+    def __init__(self, db: Session, actor: Member, *, intent_service=None, llm_service=None, prism_service=None, now: datetime | None = None, reschedule_of_id: uuid.UUID | None = None):
         self.db = db
         self.actor = actor
         self.intent_service = intent_service or IntentService()
         self.llm = llm_service or LLMService()
+        self.prism = prism_service or PrismService()
         self.now = now or datetime.now(timezone.utc)
         self.reschedule_of_id = reschedule_of_id
         self.tools = FamilyToolbox(db, actor=actor, family_timezone=FAMILY_TIMEZONE)
@@ -86,12 +90,18 @@ class AgentService:
         graph.add_node("coordinate_call", self._coordinate_call)
         graph.add_node("answer_family_query", self._answer_family_query)
         graph.add_node("draft_busy_schedule", self._draft_busy_schedule)
+        graph.add_node("draft_commitment", self._draft_commitment)
+        graph.add_node("list_commitments", self._list_commitments)
+        graph.add_node("propose_commitment_completion", self._propose_commitment_completion)
         graph.add_node("unsupported", self._unsupported)
-        graph.add_conditional_edges("classify", self._route, {"call": "coordinate_call", "query": "answer_family_query", "schedule": "draft_busy_schedule", "other": "unsupported"})
+        graph.add_conditional_edges("classify", self._route, {"call": "coordinate_call", "query": "answer_family_query", "schedule": "draft_busy_schedule", "commitment": "draft_commitment", "commitments": "list_commitments", "completion": "propose_commitment_completion", "other": "unsupported"})
         graph.add_edge(START, "classify")
         graph.add_edge("coordinate_call", END)
         graph.add_edge("answer_family_query", END)
         graph.add_edge("draft_busy_schedule", END)
+        graph.add_edge("draft_commitment", END)
+        graph.add_edge("list_commitments", END)
+        graph.add_edge("propose_commitment_completion", END)
         graph.add_edge("unsupported", END)
         self.graph = graph.compile()
 
@@ -105,16 +115,23 @@ class AgentService:
             "intents": result.model_dump(mode="json") if result else None,
             "pending_action": state.get("pending_action"),
             "schedule_draft": state.get("schedule_draft"),
+            "commitment_draft": state.get("commitment_draft"),
+            "commitment_items": state.get("commitment_items", []),
+            "completion_candidates": state.get("completion_candidates", []),
+            "classification": state.get("classification"),
             "trace": state.get("trace", []),
         }
 
     def _classify(self, state: AgentState) -> dict:
         try:
             result = self.intent_service.extract(state["user_text"])
-            route = "call" if Intent.REQUEST_CALL in result.intents else "query" if any(item in result.intents for item in (Intent.REQUEST_BRIEFING, Intent.ASK_FAMILY_INFO)) else "schedule" if Intent.UPDATE_AVAILABILITY in result.intents else "other"
-            return {"intent_result": result, "trace": state.get("trace", []) + [{"node": "classify", "status": "ok", "detail": f"intents={','.join(item.value for item in result.intents)}; route={route}"}]}
+            route = self._route({"intent_result": result})
+            classification = None
+            if any(item in result.intents for item in (Intent.SHARE_UPDATE, Intent.CREATE_COMMITMENT, Intent.COMPLETE_COMMITMENT)):
+                classification = self.prism.classify(state["user_text"]).model_dump(mode="json")
+            return {"intent_result": result, "classification": classification, "trace": state.get("trace", []) + [{"node": "classify", "status": "ok", "detail": f"intents={','.join(item.value for item in result.intents)}; route={route}; classification_source={classification['source'] if classification else 'not_applicable'}"}]}
         except Exception as exc:
-            logger.exception("Agent intent classification failed")
+            log_failure(logger, "Agent intent classification failed")
             return {"error": "intent_service_unavailable", "response_text": "I could not understand that request just now. Please try again.", "trace": state.get("trace", []) + [{"node": "classify", "status": "error", "detail": "intent service unavailable"}]}
 
     @staticmethod
@@ -124,6 +141,12 @@ class AgentService:
         intents = state["intent_result"].intents
         if Intent.REQUEST_CALL in intents:
             return "call"
+        if Intent.CREATE_COMMITMENT in intents:
+            return "commitment"
+        if Intent.LIST_COMMITMENTS in intents:
+            return "commitments"
+        if Intent.COMPLETE_COMMITMENT in intents:
+            return "completion"
         if Intent.REQUEST_BRIEFING in intents or Intent.ASK_FAMILY_INFO in intents:
             return "query"
         if Intent.UPDATE_AVAILABILITY in intents:
@@ -152,6 +175,98 @@ class AgentService:
             return {"response_text": "I can help block that time. Please give a date and a start and end time, then review it in Your weekly rhythm. Nothing has changed yet.", "schedule_draft": None, "trace": trace}
         draft["timezone"] = zone.key
         return {"response_text": "I prepared a busy-time draft. Review it in Your weekly rhythm and explicitly add it to update your schedule. Nothing has been saved yet.", "schedule_draft": draft, "trace": trace}
+
+    def _draft_commitment(self, state: AgentState) -> dict:
+        extracted = state["intent_result"].commitment_drafts
+        trace = state.get("trace", [])
+        if len(extracted) != 1:
+            return {"response_text": "What promise would you like to remember? Tell me who it is for and what you promised.", "commitment_draft": None, "trace": trace + [{"node": "draft_commitment", "status": "clarification", "detail": "no unique structured commitment extracted; no database write"}]}
+        draft = extracted[0].model_dump(mode="json")
+        draft["owner_name"] = self.actor.display_name
+        draft["classification"] = state.get("classification")
+        active_members = self.db.scalars(select(Member).where(
+            Member.family_id == self.actor.family_id,
+            Member.active.is_(True),
+            Member.id != self.actor.id,
+        ).order_by(Member.display_name)).all()
+        requested_name = (draft.get("target_name") or "").strip()
+        normalized = " ".join(requested_name.casefold().split())
+        exact_matches = [item for item in active_members if " ".join(item.display_name.casefold().split()) == normalized] if normalized else []
+        partial_matches = [item for item in active_members if normalized and normalized in item.display_name.casefold()]
+        matches = exact_matches or partial_matches
+        if len(matches) == 1:
+            draft["target_name"] = matches[0].display_name
+            draft["target_candidates"] = [{"id": str(item.id), "display_name": item.display_name} for item in active_members]
+            draft["target_resolution"] = "resolved"
+        else:
+            draft["target_name"] = None
+            draft["target_candidates"] = [{"id": str(item.id), "display_name": item.display_name} for item in active_members]
+            draft["target_resolution"] = "ambiguous" if matches else "unknown" if normalized else "selection_required"
+            if matches:
+                response = "I found more than one possible family member. Please choose who you mean before saving this promise."
+            elif normalized:
+                response = f"I could not find {requested_name} in your active family. Please choose the family member you meant before saving."
+            else:
+                response = "Who is this promise for? Please choose an active family member before saving it."
+            return {"response_text": response, "commitment_draft": draft, "trace": trace + [{"node": "draft_commitment", "status": "clarification", "detail": f"target_resolution={draft['target_resolution']}; active_family_candidates={len(draft['target_candidates'])}; no database write"}]}
+
+        due_at = draft.get("due_at")
+        time_reference = draft.get("time_reference")
+        if due_at is not None:
+            parsed_due = datetime.fromisoformat(due_at) if isinstance(due_at, str) else due_at
+            if parsed_due.tzinfo is None or parsed_due.utcoffset() is None:
+                parsed_due = parsed_due.replace(tzinfo=ZoneInfo(FAMILY_TIMEZONE))
+            draft["due_at"] = parsed_due.astimezone(timezone.utc).isoformat()
+        if due_at is None and time_reference:
+            preference = resolve_time_preference(time_reference, now=self.now, family_timezone=ZoneInfo(FAMILY_TIMEZONE))
+            minute = preference.exact_minute
+            if minute is None and preference.window_end is not None:
+                # A broad period such as “tomorrow evening” is represented as a deadline
+                # at the end of that period, rather than guessing a call time within it.
+                minute = preference.window_end
+            if preference.day is not None and minute is not None:
+                local_due = datetime.combine(preference.day, datetime.min.time().replace(hour=minute // 60, minute=minute % 60), tzinfo=ZoneInfo(FAMILY_TIMEZONE))
+                due_at = local_due.astimezone(timezone.utc).isoformat()
+                draft["due_at"] = due_at
+        return {"response_text": "I prepared a commitment draft for your review. Confirm it before it is saved; nothing has been added yet.", "commitment_draft": draft, "trace": trace + [{"node": "draft_commitment", "status": "review_required", "detail": "owner confirmation required; no database write"}]}
+
+    def _list_commitments(self, state: AgentState) -> dict:
+        rows = self.db.scalars(select(FamilyCommitment).where(
+            FamilyCommitment.family_id == self.actor.family_id,
+            FamilyCommitment.owner_id == self.actor.id,
+        ).order_by(FamilyCommitment.created_at.desc()).limit(50)).all()
+        items = []
+        for row in rows:
+            due = row.due_at
+            if row.source_event_id and row.event_offset_minutes is not None:
+                event = self.db.get(FamilyEvent, row.source_event_id)
+                if event:
+                    due = event.starts_at + timedelta(minutes=row.event_offset_minutes)
+            items.append({"id": str(row.id), "description": row.description, "status": row.status.value, "due_at": due.isoformat() if due else None, "target_id": str(row.target_id) if row.target_id else None})
+        text = f"You have {len(items)} saved promise{'s' if len(items) != 1 else ''}." if items else "You have no saved promises yet."
+        return {"response_text": text, "commitment_items": items, "trace": state.get("trace", []) + [{"node": "list_commitments", "status": "ok", "detail": f"owner-scoped commitments={len(items)}"}]}
+
+    def _propose_commitment_completion(self, state: AgentState) -> dict:
+        request = state["intent_result"].completion_requests[0] if state["intent_result"].completion_requests else None
+        query = (request.commitment_reference if request else None) or ""
+        target_name = request.target_name if request else None
+        statement = select(FamilyCommitment).where(
+            FamilyCommitment.family_id == self.actor.family_id,
+            FamilyCommitment.owner_id == self.actor.id,
+            FamilyCommitment.status == CommitmentStatus.PENDING,
+        ).order_by(FamilyCommitment.created_at.desc())
+        if target_name:
+            target = self.db.scalar(select(Member).where(Member.family_id == self.actor.family_id, Member.active.is_(True), Member.display_name.ilike(target_name.strip())))
+            if target:
+                statement = statement.where(FamilyCommitment.target_id == target.id)
+            else:
+                return {"response_text": f"I could not find {target_name} in your family. No promise was marked complete.", "completion_candidates": [], "trace": state.get("trace", []) + [{"node": "propose_commitment_completion", "status": "not_found", "detail": "no write performed"}]}
+        candidates = self.db.scalars(statement.limit(20)).all()
+        if query:
+            candidates = [row for row in candidates if query.casefold() in row.description.casefold()]
+        values = [{"id": str(row.id), "description": row.description} for row in candidates]
+        detail = "Review and explicitly mark a matching promise fulfilled." if values else "No matching pending promise was found."
+        return {"response_text": f"I found {len(values)} possible promise(s). {detail} Nothing has been marked complete.", "completion_candidates": values, "trace": state.get("trace", []) + [{"node": "propose_commitment_completion", "status": "review_required" if values else "not_found", "detail": "completion requires owner action"}]}
 
     def _coordinate_call(self, state: AgentState) -> dict:
         result: IntentResult = state["intent_result"]
@@ -183,7 +298,7 @@ class AgentService:
             return self._out(state, slots_result["clarification"], "availability clarification")
         slots = slots_result["slots"]
         if not slots:
-            return self._out(state, f"I could not find a 15-minute time when both you and {target.display_name} are available in the next three weeks. You can confirm calling hours and update busy times, then try again.", "no common availability")
+            return self._out(state, f"I could not find a 15-minute time when both you and {target.display_name} are available in the next three weeks. Check that potential availability is enabled in My Time and review your busy blocks, then try again.", "no common availability")
         chosen = slots[0]
         starts_at = datetime.fromisoformat(chosen["starts_at"]).astimezone(timezone.utc)
         starter = self._conversation_starter(target)
@@ -250,7 +365,7 @@ class AgentService:
             text = self.llm.generate(json.dumps(source, ensure_ascii=False), system_prompt=STARTER_PROMPT).strip()
             return text[:500] if text else None
         except Exception:
-            logger.exception("Conversation starter generation failed")
+            log_failure(logger, "Conversation starter generation failed")
             return None
 
     def _answer_family_query(self, state: AgentState) -> dict:

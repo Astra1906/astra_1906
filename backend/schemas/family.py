@@ -17,10 +17,12 @@ class CircleOut(ReadModel):
 class DemoFamilyCreate(BaseModel):
     family_name: str = Field(min_length=1, max_length=120)
     member_name: str = Field(min_length=1, max_length=120)
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class MemberCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=120)
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class MemberOut(ReadModel):

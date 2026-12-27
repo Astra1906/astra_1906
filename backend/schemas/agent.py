@@ -14,6 +14,10 @@ class AgentInteractionResponse(BaseModel):
     intents: dict | None
     pending_action: dict | None = None
     schedule_draft: dict | None = None
+    commitment_draft: dict | None = None
+    commitment_items: list[dict] = Field(default_factory=list)
+    completion_candidates: list[dict] = Field(default_factory=list)
+    classification: dict | None = None
     trace: list[dict]
 
 

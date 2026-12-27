@@ -8,14 +8,15 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.config import DEMO_SESSION_TTL_HOURS, DEMO_SESSIONS_ENABLED, MAX_ACTIVE_DEMO_SESSIONS
+from backend.config import DEMO_SESSION_TTL_HOURS, DEMO_SESSIONS_ENABLED, MAX_ACTIVE_DEMO_SESSIONS, PUBLIC_REGISTRATION_ENABLED
 from backend.db import get_db
-from backend.models import AvailabilitySlot, CallProposal, DemoSession, FamilyCircle, FamilyEvent, FamilyInvitation, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, SchedulingMode, Notification, NotificationPreference, PendingAgentAction, ProactiveSuggestion, Reminder, UpdateStatus, User
-from backend.schemas.auth import AuthTokenResponse, DemoPersonaSwitch, DemoSessionOut, DemoSessionStateOut, FamilyCreateRequest, InvitationCreateRequest, InvitationOut, InvitationRedeemRequest, LoginRequest, RegisterRequest, UserOut
+from backend.models import AvailabilitySlot, BusyInterval, CallProposal, DemoSession, FamilyCircle, FamilyEvent, FamilyInvitation, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, Notification, NotificationPreference, PendingAgentAction, ProactiveSuggestion, Reminder, UpdateStatus, User
+from backend.schemas.auth import AuthTokenResponse, DemoPersonaSwitch, DemoSessionCreate, DemoSessionOut, DemoSessionStateOut, FamilyCreateRequest, InvitationCreateRequest, InvitationOut, InvitationRedeemRequest, LoginRequest, RegisterRequest, UserOut
 from backend.schemas.family import CircleOut, MemberOut
 from backend.security import TokenError, create_access_token, decode_access_token, hash_password, verify_password
 from backend.api.identity import bearer_value, require_demo_session
 from backend.api.family import member_dep
+from backend.scheduling_preferences import initialize_member_schedule
 
 router = APIRouter(prefix="/api/v1", tags=["authentication and demo sessions"])
 
@@ -43,6 +44,8 @@ def current_demo_session_dep(authorization: str | None = Header(default=None), d
 
 @router.post("/auth/register", response_model=AuthTokenResponse, status_code=201)
 def register(payload: RegisterRequest, db: Session = Depends(get_db)):
+    if not PUBLIC_REGISTRATION_ENABLED:
+        raise HTTPException(status_code=404, detail="Public account registration is disabled")
     if db.scalar(select(User.id).where(User.email == payload.email)):
         raise HTTPException(status_code=409, detail="An account with that email already exists")
     user = User(email=payload.email, password_hash=hash_password(payload.password))
@@ -89,6 +92,8 @@ def create_family(payload: FamilyCreateRequest, user: User = Depends(current_use
     db.flush()
     member = Member(family_id=family.id, display_name=payload.display_name.strip(), role=MemberRole.ADMIN, user_id=user.id)
     db.add(member)
+    db.flush()
+    initialize_member_schedule(db, member, payload.timezone)
     db.commit()
     db.refresh(family)
     db.refresh(member)
@@ -125,6 +130,8 @@ def redeem_invitation(payload: InvitationRedeemRequest, user: User = Depends(cur
     invitation.uses += 1
     db.add(member)
     try:
+        db.flush()
+        initialize_member_schedule(db, member, payload.timezone)
         db.commit()
         db.refresh(member)
     except IntegrityError as exc:
@@ -135,7 +142,7 @@ def redeem_invitation(payload: InvitationRedeemRequest, user: User = Depends(cur
 
 def _delete_demo_family(db: Session, family_id: uuid.UUID) -> None:
     # Delete in FK-safe order for both PostgreSQL and SQLite test databases.
-    for model in (ProactiveSuggestion, NotificationPreference, PendingAgentAction, Notification, CallProposal, Reminder, AvailabilitySlot, FamilyEvent, FamilyUpdate, FamilyInvitation, Member):
+    for model in (ProactiveSuggestion, NotificationPreference, PendingAgentAction, Notification, CallProposal, Reminder, BusyInterval, AvailabilitySlot, FamilyEvent, FamilyUpdate, FamilyInvitation, MemberSchedulingPreference, Member):
         db.execute(delete(model).where(model.family_id == family_id))
     db.execute(delete(FamilyCircle).where(FamilyCircle.id == family_id))
 
@@ -152,7 +159,7 @@ def cleanup_expired_demo_sessions(db: Session, *, now: datetime | None = None) -
     return len(rows)
 
 
-def _demo_family(db: Session) -> tuple[FamilyCircle, Member, list[Member]]:
+def _demo_family(db: Session, timezone_hint: str | None = None) -> tuple[FamilyCircle, Member, list[Member]]:
     suffix = secrets.token_hex(4)
     family = FamilyCircle(name=f"Demo family {suffix}")
     db.add(family)
@@ -162,27 +169,26 @@ def _demo_family(db: Session) -> tuple[FamilyCircle, Member, list[Member]]:
     meera = Member(family_id=family.id, display_name="Meera")
     db.add_all([actor, ravi, meera])
     db.flush()
-    db.add_all([MemberSchedulingPreference(member_id=item.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata") for item in (actor, ravi)])
+    for item in (actor, ravi, meera):
+        initialize_member_schedule(db, item, timezone_hint)
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     start = now + timedelta(days=1)
     db.add_all([
         FamilyUpdate(family_id=family.id, author_id=ravi.id, content="Ravi planted a basil seedling on the balcony this week.", status=UpdateStatus.APPROVED),
         FamilyEvent(family_id=family.id, title="Meera's music recital", starts_at=start + timedelta(days=1)),
-        AvailabilitySlot(family_id=family.id, member_id=actor.id, starts_at=start, ends_at=start + timedelta(hours=1), confirmed=True),
-        AvailabilitySlot(family_id=family.id, member_id=ravi.id, starts_at=start + timedelta(minutes=10), ends_at=start + timedelta(hours=1), confirmed=True),
     ])
     return family, actor, [actor, ravi, meera]
 
 
 @router.post("/demo/sessions", response_model=DemoSessionOut, status_code=201)
-def create_demo_session(db: Session = Depends(get_db)):
+def create_demo_session(payload: DemoSessionCreate | None = None, db: Session = Depends(get_db)):
     if not DEMO_SESSIONS_ENABLED:
         raise HTTPException(status_code=404, detail="Judge demo sessions are disabled")
     cleanup_expired_demo_sessions(db)
     active = db.scalar(select(func.count()).select_from(DemoSession).where(DemoSession.expires_at > datetime.now(timezone.utc))) or 0
     if active >= MAX_ACTIVE_DEMO_SESSIONS:
         raise HTTPException(status_code=503, detail="Demo capacity is temporarily full")
-    family, actor, members = _demo_family(db)
+    family, actor, members = _demo_family(db, payload.timezone if payload else None)
     raw = secrets.token_urlsafe(32)
     expires = datetime.now(timezone.utc) + timedelta(hours=DEMO_SESSION_TTL_HOURS)
     db.add(DemoSession(token_hash=hashlib.sha256(raw.encode()).hexdigest(), family_id=family.id, current_member_id=actor.id, expires_at=expires))

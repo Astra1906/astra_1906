@@ -76,6 +76,13 @@ class SuggestionTrigger(str, enum.Enum):
     FAMILY_UPDATE = "family_update"
     PENDING_CALL = "pending_call"
     SHARED_AVAILABILITY = "shared_availability"
+    COMMITMENT_DUE = "commitment_due"
+
+
+class CommitmentStatus(str, enum.Enum):
+    PENDING = "pending"
+    FULFILLED = "fulfilled"
+    DISMISSED = "dismissed"
 
 
 class FamilyCircle(Base):
@@ -128,6 +135,7 @@ class MemberSchedulingPreference(Base):
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
     preferred_call_start: Mapped[time] = mapped_column(Time(), default=time(8), nullable=False)
     preferred_call_end: Mapped[time] = mapped_column(Time(), default=time(22), nullable=False)
+    availability_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, server_default=text("true"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -194,6 +202,57 @@ class FamilyUpdate(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     family: Mapped[FamilyCircle] = relationship(back_populates="updates")
     events: Mapped[list["FamilyEvent"]] = relationship(back_populates="source_update")
+
+
+class FamilyCommitment(Base):
+    __tablename__ = "family_commitments"
+    __table_args__ = (
+        Index("ix_commitments_family_status_due", "family_id", "status", "due_at"),
+        Index("ix_commitments_owner_status", "owner_id", "status"),
+        Index("uq_pending_commitment_dedupe", "family_id", "owner_id", "dedupe_key", unique=True, postgresql_where=text("status = 'pending'"), sqlite_where=text("status = 'pending'")),
+        CheckConstraint("event_offset_minutes IS NULL OR source_event_id IS NOT NULL", name="ck_commitment_event_offset_requires_event"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    family_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_circles.id", ondelete="CASCADE"), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), nullable=False)
+    target_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("members.id", ondelete="SET NULL"))
+    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_context: Mapped[str | None] = mapped_column(String(200))
+    source_update_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_updates.id", ondelete="SET NULL"))
+    source_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_events.id", ondelete="SET NULL"))
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    event_offset_minutes: Mapped[int | None] = mapped_column()
+    status: Mapped[CommitmentStatus] = mapped_column(enum_type(CommitmentStatus), default=CommitmentStatus.PENDING, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DailySchedulerBudget(Base):
+    __tablename__ = "daily_scheduler_budgets"
+
+    day: Mapped[date] = mapped_column(Date(), primary_key=True)
+    reserved_requests: Mapped[int] = mapped_column(default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class PublicAIDailyBudget(Base):
+    """One persistent cap shared by every account and judge demo session."""
+    __tablename__ = "public_ai_daily_budgets"
+
+    day: Mapped[date] = mapped_column(Date(), primary_key=True)
+    reserved_requests: Mapped[int] = mapped_column(default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class MemberDailySuggestionBudget(Base):
+    __tablename__ = "member_daily_suggestion_budgets"
+    __table_args__ = (Index("ix_member_suggestion_budget_day", "day"),)
+
+    member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date(), primary_key=True)
+    reserved_suggestions: Mapped[int] = mapped_column(default=0, nullable=False)
 
 
 class FamilyEvent(Base):
@@ -323,6 +382,7 @@ class ProactiveSuggestion(Base):
     source_update_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_updates.id", ondelete="SET NULL"))
     source_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_events.id", ondelete="SET NULL"))
     source_call_proposal_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("call_proposals.id", ondelete="SET NULL"))
+    source_commitment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_commitments.id", ondelete="SET NULL"))
     proposed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[SuggestionStatus] = mapped_column(enum_type(SuggestionStatus), default=SuggestionStatus.PENDING, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

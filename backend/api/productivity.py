@@ -12,6 +12,8 @@ from backend.api.family import member_dep
 from backend.db import get_db
 from backend.models import Member, MemberRole, NotificationPreference, ProactiveSuggestion, SuggestionStatus
 from backend.schemas.productivity import BriefingRequest, BriefingResult, NotificationPreferenceInput, NotificationPreferenceOut, SuggestionOut
+from backend.public_ai_budget import require_public_ai_requests
+from backend.observability import log_failure
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["briefings and proactive suggestions"])
@@ -19,23 +21,25 @@ router = APIRouter(prefix="/api/v1", tags=["briefings and proactive suggestions"
 
 @router.get("/briefings", response_model=BriefingResult)
 def get_briefing(language_code: str = Query("hi-IN"), actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
+    require_public_ai_requests(db, 2)
     try:
         return BriefingService(db, actor).generate(language_code=language_code)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Unsupported briefing language") from exc
     except Exception as exc:
-        logger.exception("Briefing generation failed")
+        log_failure(logger, "Briefing generation failed")
         raise HTTPException(status_code=502, detail="Briefing service is temporarily unavailable") from exc
 
 
 @router.post("/briefings/audio", response_model=BriefingResult)
 def get_audio_briefing(payload: BriefingRequest, actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
+    require_public_ai_requests(db, 3)
     try:
         return BriefingService(db, actor).generate(language_code=payload.language_code, include_audio=True)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Unsupported briefing language") from exc
     except Exception as exc:
-        logger.exception("Audio briefing generation failed")
+        log_failure(logger, "Audio briefing generation failed")
         raise HTTPException(status_code=502, detail="Audio briefing service is temporarily unavailable") from exc
 
 
@@ -98,5 +102,5 @@ def evaluate_proactive(actor: Member = Depends(member_dep), db: Session = Depend
     try:
         return ProactiveService(db).evaluate_family(actor.family_id)
     except Exception as exc:
-        logger.exception("Manual proactive evaluation failed")
+        log_failure(logger, "Manual proactive evaluation failed")
         raise HTTPException(status_code=502, detail="Proactive evaluation is temporarily unavailable") from exc

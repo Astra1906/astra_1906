@@ -5,9 +5,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from backend.availability import AvailabilityCalculator, merge, subtract
+from backend.agent.tools import intersect_intervals
 from backend.agent.approvals import _is_still_available
 from backend.db import Base
 from backend.models import AvailabilitySlot, BusyInterval, CallProposal, FamilyCircle, Member, MemberSchedulingPreference, PendingAgentAction, ProposalStatus, SchedulingMode
+from backend.scheduling_preferences import initialize_member_schedule
 
 
 def test_merge_and_subtract_overlapping_busy_intervals():
@@ -53,6 +55,55 @@ def test_unconfigured_and_legacy_account_compatibility():
         calc = AvailabilityCalculator(db, now=now)
         assert calc.free_intervals(family.id, fresh.id) == []
         assert calc.free_intervals(family.id, old.id)
+    Base.metadata.drop_all(engine); engine.dispose()
+
+
+def test_new_members_get_immediate_default_windows_and_busy_blocks_reduce_them(monkeypatch):
+    import backend.scheduling_preferences as preference_defaults
+    monkeypatch.setattr(preference_defaults, "FAMILY_TIMEZONE", "Asia/Kolkata")
+    engine = create_engine("sqlite+pysqlite://")
+    Base.metadata.create_all(engine)
+    now = datetime(2026, 12, 27, 10, tzinfo=timezone.utc)
+    with Session(engine) as db:
+        family = FamilyCircle(name="New defaults"); db.add(family); db.flush()
+        first = Member(family_id=family.id, display_name="Asha")
+        second = Member(family_id=family.id, display_name="Ravi")
+        db.add_all([first, second]); db.flush()
+        first_pref = initialize_member_schedule(db, first, "America/Los_Angeles")
+        second_pref = initialize_member_schedule(db, second, "not/a-timezone")
+        db.flush()
+        assert first_pref.mode == second_pref.mode == SchedulingMode.BUSY_TIME
+        assert first_pref.timezone == "America/Los_Angeles"
+        assert second_pref.timezone == "Asia/Kolkata"
+        assert first_pref.preferred_call_start == second_pref.preferred_call_start == time(8)
+        assert first_pref.preferred_call_end == second_pref.preferred_call_end == time(22)
+        assert first_pref.confirmed_at is not None and second_pref.confirmed_at is not None
+        calculator = AvailabilityCalculator(db, now=now, horizon_days=2)
+        shared_before = intersect_intervals(calculator.free_intervals(family.id, first.id), calculator.free_intervals(family.id, second.id), now=now)
+        assert shared_before
+        db.add(BusyInterval(family_id=family.id, member_id=first.id, timezone=first_pref.timezone, starts_at=datetime(2026, 12, 28, 18, tzinfo=timezone.utc), ends_at=datetime(2026, 12, 28, 20, tzinfo=timezone.utc)))
+        db.flush()
+        shared_after = intersect_intervals(calculator.free_intervals(family.id, first.id), calculator.free_intervals(family.id, second.id), now=now)
+        assert shared_after
+        blocked = datetime(2026, 12, 28, 18, tzinfo=timezone.utc)
+        assert not calculator.contains(family.id, first.id, blocked, blocked + timedelta(minutes=15))
+        # The blocked member loses exactly the busy interval from its default day.
+        assert sum((end - start for start, end in calculator.free_intervals(family.id, first.id)), timedelta()) < sum((end - start for start, end in calculator.free_intervals(family.id, second.id)), timedelta())
+    Base.metadata.drop_all(engine); engine.dispose()
+
+
+def test_custom_preferences_are_preserved_and_availability_can_be_disabled():
+    engine = create_engine("sqlite+pysqlite://")
+    Base.metadata.create_all(engine)
+    now = datetime(2026, 12, 27, 10, tzinfo=timezone.utc)
+    with Session(engine) as db:
+        family = FamilyCircle(name="Custom defaults"); db.add(family); db.flush()
+        member = Member(family_id=family.id, display_name="Asha"); db.add(member); db.flush()
+        custom = MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.BUSY_TIME, timezone="Europe/London", preferred_call_start=time(9), preferred_call_end=time(18), availability_enabled=False, confirmed_at=now)
+        db.add(custom); db.flush()
+        assert initialize_member_schedule(db, member, "Asia/Kolkata") is custom
+        assert (custom.timezone, custom.preferred_call_start, custom.preferred_call_end, custom.availability_enabled) == ("Europe/London", time(9), time(18), False)
+        assert AvailabilityCalculator(db, now=now).free_intervals(family.id, member.id) == []
     Base.metadata.drop_all(engine); engine.dispose()
 
 

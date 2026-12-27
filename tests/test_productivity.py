@@ -41,7 +41,8 @@ def productivity_db():
     engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    # Stable daytime in the configured Asia/Kolkata zone, outside quiet hours.
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
     with sessions() as db:
         family = models.FamilyCircle(name="Productivity family")
         other = models.FamilyCircle(name="Other family")
@@ -79,7 +80,7 @@ def test_proactive_eligibility_creates_source_referenced_suggestion(productivity
 def test_duplicate_suggestion_prevention_includes_dismissals(productivity_db):
     sessions, ids, now = productivity_db
     with sessions() as db:
-        db.add(models.NotificationPreference(family_id=ids["family"], member_id=ids["member"], proactive_enabled=True, quiet_start=time(23), quiet_end=time(7), cooldown_hours=0, timezone="UTC"))
+        db.add(models.NotificationPreference(family_id=ids["family"], member_id=ids["member"], proactive_enabled=True, quiet_start=time(22), quiet_end=time(6), cooldown_hours=0, timezone="UTC"))
         db.commit()
         first = ProactiveService(db, llm_service=FakeLLM(), now=now).evaluate_family(ids["family"])
         row = db.scalar(select(models.ProactiveSuggestion).where(models.ProactiveSuggestion.member_id == ids["member"]))
@@ -97,7 +98,7 @@ def test_proactive_respects_quiet_hours_and_preferences(productivity_db, quiet, 
     with sessions() as db:
         db.add(models.NotificationPreference(
             family_id=ids["family"], member_id=ids["member"], proactive_enabled=enabled,
-            quiet_start=time(23), quiet_end=time(7), cooldown_hours=0, timezone="Asia/Kolkata",
+            quiet_start=time(22), quiet_end=time(6), cooldown_hours=0, timezone="Asia/Kolkata",
         ))
         db.commit()
         llm = FakeLLM()
@@ -241,7 +242,7 @@ def test_manual_evaluation_requires_demo_admin(monkeypatch, productivity_db):
 
 def test_notification_quiet_window_crosses_midnight():
     now = datetime(2026, 12, 26, 20, 0, tzinfo=timezone.utc)
-    assert is_quiet_now(now, quiet_start=time(23), quiet_end=time(7), timezone_name="Asia/Kolkata")
+    assert is_quiet_now(now, quiet_start=time(22), quiet_end=time(6), timezone_name="Asia/Kolkata")
 
 
 def test_scheduler_catches_cycle_errors_and_continues():
@@ -254,3 +255,68 @@ def test_proactive_never_creates_call_proposals_without_approval(productivity_db
     with sessions() as db:
         ProactiveService(db, llm_service=FakeLLM(), now=now).evaluate_family(ids["family"])
         assert db.scalar(select(func.count()).select_from(models.CallProposal)) == 0
+
+
+def test_proactive_suggestions_persist_two_per_member_daily_limit(productivity_db):
+    sessions, ids, now = productivity_db
+    with sessions() as db:
+        for member_id in (ids["member"], ids["relative"]):
+            db.add(models.NotificationPreference(family_id=ids["family"], member_id=member_id, proactive_enabled=True, quiet_start=time(22), quiet_end=time(6), cooldown_hours=0, timezone="UTC"))
+        for index in range(4):
+            db.add(models.FamilyEvent(family_id=ids["family"], title=f"Family event {index}", starts_at=now + timedelta(days=1, minutes=index)))
+        db.commit()
+        result = ProactiveService(db, llm_service=FakeLLM(), now=now, max_per_member_daily=2, ai_daily_budget=25).evaluate_family(ids["family"])
+        for member_id in (ids["member"], ids["relative"]):
+            reserved = db.get(models.MemberDailySuggestionBudget, (member_id, now.date()))
+            assert reserved is not None and reserved.reserved_suggestions == 2
+        assert result["created"] == 4
+        second = ProactiveService(db, llm_service=FakeLLM(), now=now + timedelta(hours=1), max_per_member_daily=2, ai_daily_budget=25).evaluate_family(ids["family"])
+        assert second["created"] == 0
+        assert second["skipped_daily_member_limit"] > 0
+
+
+def test_global_proactive_ai_budget_is_persistent_and_bounded(productivity_db):
+    sessions, ids, now = productivity_db
+    with sessions() as db:
+        for member_id in (ids["member"], ids["relative"]):
+            db.add(models.NotificationPreference(family_id=ids["family"], member_id=member_id, proactive_enabled=True, quiet_start=time(22), quiet_end=time(6), cooldown_hours=0, timezone="UTC"))
+        extra = models.Member(family_id=ids["family"], display_name="Mira")
+        db.add(extra)
+        db.flush()
+        db.add(models.FamilyUpdate(family_id=ids["family"], author_id=extra.id, content="Mira visited the garden.", status=models.UpdateStatus.APPROVED))
+        db.commit()
+        llm = FakeLLM()
+        first = ProactiveService(db, llm_service=llm, now=now, max_per_member_daily=5, ai_daily_budget=1).evaluate_family(ids["family"])
+        reservation = db.get(models.DailySchedulerBudget, now.date())
+        assert reservation is not None and reservation.reserved_requests == 1
+        assert len(llm.calls) == 1
+        assert first["skipped_ai_budget"] >= 1
+        second = ProactiveService(db, llm_service=FakeLLM(), now=now + timedelta(hours=1), max_per_member_daily=5, ai_daily_budget=1).evaluate_family(ids["family"])
+        assert second["ai_requests_reserved"] == 0
+        assert second["skipped_ai_budget"] >= 1
+
+
+def test_event_relative_commitment_creates_deterministic_follow_up_opportunity(productivity_db):
+    sessions, ids, now = productivity_db
+    with sessions() as db:
+        commitment = models.FamilyCommitment(
+            family_id=ids["family"], owner_id=ids["member"], target_id=ids["relative"],
+            description="Ask Ravi how the recital went", dedupe_key="event-aware-test",
+            source_event_id=ids["event"], event_offset_minutes=0, status=models.CommitmentStatus.PENDING,
+        )
+        db.add(commitment)
+        db.commit()
+        service = ProactiveService(db, llm_service=FakeLLM(), now=now + timedelta(days=2, minutes=1))
+        opportunities = service._opportunities(ids["family"], db.get(models.Member, ids["member"]))
+        match = next(item for item in opportunities if item.source_commitment_id == commitment.id)
+        assert match.trigger == models.SuggestionTrigger.COMMITMENT_DUE
+        assert match.source_event_id == ids["event"]
+        assert "recital" in match.facts["description"]
+
+
+def test_proactive_evaluation_observes_shutdown_between_members(productivity_db):
+    sessions, ids, now = productivity_db
+    with sessions() as db:
+        result = ProactiveService(db, llm_service=FakeLLM(), now=now, should_stop=lambda: True).evaluate_family(ids["family"])
+        assert result["stopped"] == 1
+        assert result["members_checked"] == 0

@@ -7,24 +7,23 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from sqlalchemy.orm import Session
 
+from backend.audio_formats import ALLOWED_AUDIO_TYPES, ALLOWED_EXTENSIONS, has_audio_container_signature, read_audio_header, supported_audio_extension
 from backend.api.dependencies import get_voice_service
 from backend.languages import get_language
 from backend.services.voice_service import VoiceService
 from backend.api.family import member_dep
 from backend.models import Member
+from backend.db import get_db
+from backend.public_ai_budget import require_public_ai_requests
+from backend.observability import log_failure
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["voice"])
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
-ALLOWED_AUDIO_TYPES = {
-    "audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3",
-    "audio/mp4", "audio/x-m4a", "audio/aac", "audio/ogg", "audio/webm",
-    "audio/flac", "audio/x-flac", "application/octet-stream",
-}
-ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4", ".aac", ".ogg", ".webm", ".flac"}
 
 
 class VoiceResponse(BaseModel):
@@ -42,10 +41,10 @@ async def process_voice(
     speaker: str | None = Form(None),
     actor: Member = Depends(member_dep),
     service: VoiceService = Depends(get_voice_service),
+    db: Session = Depends(get_db),
 ) -> VoiceResponse:
-    media_type = (file.content_type or "").lower()
-    extension = Path(file.filename or "").suffix.lower()
-    if media_type not in ALLOWED_AUDIO_TYPES or extension not in ALLOWED_EXTENSIONS:
+    extension = supported_audio_extension(file.filename, file.content_type)
+    if extension is None:
         await file.close()
         raise HTTPException(status_code=415, detail="Unsupported audio format")
     language = get_language(language_code)
@@ -68,7 +67,11 @@ async def process_voice(
                 handle.write(chunk)
         if size == 0:
             raise HTTPException(status_code=400, detail="Audio upload is empty")
+        header = await run_in_threadpool(read_audio_header, input_path)
+        if not has_audio_container_signature(extension, header):
+            raise HTTPException(status_code=400, detail="Audio recording is unreadable. Please record it again.")
 
+        require_public_ai_requests(db, 4)
         result = await run_in_threadpool(service.process, input_path, language_code, selected_speaker)
         output_path = result.get("response_audio")
         audio_bytes = await run_in_threadpool(Path(output_path).read_bytes)
@@ -81,7 +84,7 @@ async def process_voice(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Voice processing failed")
+        log_failure(logger, "Voice processing failed")
         raise HTTPException(status_code=502, detail="Voice service is temporarily unavailable") from exc
     finally:
         await file.close()

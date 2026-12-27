@@ -12,6 +12,8 @@ from backend import models
 from backend.api import auth as auth_api, family as family_api, identity
 from backend.db import Base, get_db
 from backend.main import app, rate_limiter
+from backend.availability import AvailabilityCalculator
+from backend.agent.tools import intersect_intervals
 
 
 @pytest.fixture
@@ -60,6 +62,15 @@ def test_registration_hashes_password_and_login_returns_expiring_token(auth_db):
     assert client.get("/api/v1/auth/me", headers=auth(token)).json()["email"] == "asha@example.test"
 
 
+def test_public_registration_can_be_disabled_for_judge_only_production(monkeypatch, auth_db):
+    from backend.api import auth as auth_api
+    monkeypatch.setattr(auth_api, "PUBLIC_REGISTRATION_ENABLED", False)
+    response = TestClient(app).post("/api/v1/auth/register", json={"email": "closed@example.test", "password": "ValidPassword123!"})
+    assert response.status_code == 404
+    with auth_db() as db:
+        assert db.scalar(select(models.User).where(models.User.email == "closed@example.test")) is None
+
+
 def test_expired_jwt_is_rejected(auth_db, monkeypatch):
     from backend.security import create_access_token
     from backend.models import User
@@ -82,6 +93,25 @@ def test_family_creation_and_cross_family_isolation(auth_db):
     assert client.get("/api/v1/family/members", headers=auth(first)).json()[0]["display_name"] == "Asha"
     assert client.get("/api/v1/family/members", headers=auth(second)).json()[0]["display_name"] == "Ravi"
     assert client.get("/api/v1/family/members").status_code == 401
+
+
+def test_family_creation_and_invitation_join_initialize_default_scheduling(auth_db):
+    client = TestClient(app)
+    admin = register(client, "schedule-admin@example.test")
+    invitee = register(client, "schedule-invitee@example.test")
+    family = client.post("/api/v1/auth/families", headers=auth(admin), json={"family_name": "Default windows", "display_name": "Asha", "timezone": "Europe/London"})
+    assert family.status_code == 201
+    code = client.post("/api/v1/auth/invitations", headers=auth(admin), json={}).json()["code"]
+    joined = client.post("/api/v1/auth/invitations/redeem", headers=auth(invitee), json={"code": code, "display_name": "Ravi", "timezone": "Asia/Kolkata"})
+    assert joined.status_code == 201
+    with auth_db() as db:
+        members = db.scalars(select(models.Member).where(models.Member.family_id == uuid.UUID(family.json()["family"]["id"]))).all()
+        preferences = [db.get(models.MemberSchedulingPreference, member.id) for member in members]
+        assert len(preferences) == 2
+        assert all(item.mode == models.SchedulingMode.BUSY_TIME and item.availability_enabled for item in preferences)
+        assert {item.timezone for item in preferences} == {"Europe/London", "Asia/Kolkata"}
+        assert all(item.preferred_call_start.isoformat().startswith("08:00") and item.preferred_call_end.isoformat().startswith("22:00") for item in preferences)
+        assert AvailabilityCalculator(db).free_intervals(members[0].family_id, members[0].id)
 
 
 def test_invitation_code_is_one_use_and_attaches_member_to_only_inviting_family(auth_db):
@@ -119,11 +149,21 @@ def test_expired_invitation_is_rejected(auth_db):
 
 def test_demo_sessions_are_isolated_and_persona_switch_is_session_scoped(auth_db):
     client = TestClient(app)
-    first = client.post("/api/v1/demo/sessions")
+    first = client.post("/api/v1/demo/sessions", json={"timezone": "America/New_York"})
     second = client.post("/api/v1/demo/sessions")
     assert first.status_code == second.status_code == 201
     first_data, second_data = first.json(), second.json()
     assert first_data["family_id"] != second_data["family_id"]
+    with auth_db() as db:
+        demo_members = db.scalars(select(models.Member).where(models.Member.family_id == uuid.UUID(first_data["family_id"]))).all()
+        demo_preferences = [db.get(models.MemberSchedulingPreference, member.id) for member in demo_members]
+        assert len(demo_preferences) == 3
+        assert all(pref.mode == models.SchedulingMode.BUSY_TIME and pref.timezone == "America/New_York" and pref.availability_enabled for pref in demo_preferences)
+        calculator = AvailabilityCalculator(db)
+        first_free = calculator.free_intervals(demo_members[0].family_id, demo_members[0].id)
+        second_free = calculator.free_intervals(demo_members[0].family_id, demo_members[1].id)
+        assert intersect_intervals(first_free, second_free, now=datetime.now(timezone.utc))
+        assert not db.scalars(select(models.AvailabilitySlot).where(models.AvailabilitySlot.family_id == uuid.UUID(first_data["family_id"]))).all()
     assert client.post("/api/v1/auth/invitations", headers=auth(first_data["access_token"]), json={}).status_code == 403
     target = next(item for item in first_data["members"] if item["display_name"] == "Ravi")
     switch = client.post("/api/v1/demo/sessions/switch", headers=auth(first_data["access_token"]), json={"member_id": target["id"]})

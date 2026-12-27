@@ -32,6 +32,12 @@ INTENT DEFINITIONS:
 
 6. unknown:
    The message does not match any supported intent.
+7. create_commitment:
+   The user personally and explicitly says they promised or intend to do something.
+8. list_commitments:
+   The user asks about commitments they themselves made.
+9. complete_commitment:
+   The owner reports they may have fulfilled their own existing commitment.
 
 IMPORTANT DISTINCTIONS:
 
@@ -42,6 +48,16 @@ IMPORTANT DISTINCTIONS:
 - A message can contain multiple independent intents.
 - If a family event is explicitly shared, include
   share_update.
+- Never create or complete a commitment based only on another person's statement.
+- Commitments are proposals. Extract only the user's own explicit promise, with no
+  owner/member IDs. Their owner must review and confirm persistence.
+- "I promised to call Mani after his interview" is create_commitment with description
+  "Call Mani after his interview", target_name "Mani", source_event_title "interview".
+- "Remind me to ask Papa how his appointment went" is a follow-up proposal; do not
+  assume the user promised unless they explicitly state a promise.
+- "What promises have I made to my family?" is list_commitments.
+- "I already spoke to Ath" is complete_commitment only as a proposal; it never marks
+  anything fulfilled by itself.
 
 BUSY-TIME EXTRACTION EXAMPLES:
 
@@ -103,7 +119,11 @@ Return this JSON structure:
         }
     ],
     "availability": [{"time_reference": "", "start_date": null, "start_time": null,
-      "end_time": null, "recurrence_weekdays": null, "all_day": false}]
+      "end_time": null, "recurrence_weekdays": null, "all_day": false}],
+    "commitment_drafts": [{"description": "", "target_name": null,
+      "source_event_title": null, "due_at": null, "event_offset_minutes": null,
+      "time_reference": null}],
+    "completion_requests": [{"target_name": null, "commitment_reference": null}]
 }
 The intents list must NEVER be empty.
 

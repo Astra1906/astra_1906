@@ -11,16 +11,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from backend.audio_formats import has_audio_container_signature, read_audio_header, supported_audio_extension
 from backend.agent.approvals import cancel_confirmed_proposal, decide_agent_action, respond_to_proposal
 from backend.agent.service import AgentService
 from backend.api.dependencies import get_voice_service
 from backend.api.family import member_dep
-from backend.api.voice import ALLOWED_AUDIO_TYPES, ALLOWED_EXTENSIONS, CHUNK_SIZE, MAX_UPLOAD_BYTES
+from backend.api.voice import CHUNK_SIZE, MAX_UPLOAD_BYTES
 from backend.languages import get_language
 from backend.db import get_db
 from backend.models import CallProposal, Member, Notification, ProposalStatus
 from backend.schemas.agent import ActionDecision, AgentInteractionRequest, AgentInteractionResponse, AgentVoiceResponse, CallProposalOut, NotificationOut, ProposalResponseRequest
 from backend.services.voice_service import VoiceService
+from backend.public_ai_budget import require_public_ai_requests
+from backend.observability import log_failure
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
@@ -28,10 +31,11 @@ router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
 
 @router.post("/interactions", response_model=AgentInteractionResponse)
 def start_text_interaction(payload: AgentInteractionRequest, actor: Member = Depends(member_dep), db: Session = Depends(get_db)):
+    require_public_ai_requests(db, 6)
     try:
         return AgentService(db, actor).run(payload.message)
     except Exception as exc:
-        logger.exception("Agent interaction failed")
+        log_failure(logger, "Agent interaction failed")
         raise HTTPException(status_code=502, detail="Agent interaction is temporarily unavailable") from exc
 
 
@@ -43,8 +47,8 @@ async def start_voice_interaction(
     db: Session = Depends(get_db),
     voice: VoiceService = Depends(get_voice_service),
 ):
-    extension = Path(file.filename or "").suffix.lower()
-    if (file.content_type or "").lower() not in ALLOWED_AUDIO_TYPES or extension not in ALLOWED_EXTENSIONS:
+    extension = supported_audio_extension(file.filename, file.content_type)
+    if extension is None:
         await file.close()
         raise HTTPException(status_code=415, detail="Unsupported audio format")
     language = get_language(language_code)
@@ -65,6 +69,10 @@ async def start_voice_interaction(
                 handle.write(chunk)
         if not size:
             raise HTTPException(status_code=400, detail="Audio upload is empty")
+        header = await run_in_threadpool(read_audio_header, path)
+        if not has_audio_container_signature(extension, header):
+            raise HTTPException(status_code=400, detail="Audio recording is unreadable. Please record it again.")
+        require_public_ai_requests(db, 8)
         transcript = await run_in_threadpool(voice.stt.transcribe, path, language_code)
         result = await run_in_threadpool(AgentService(db, actor).run, transcript)
         output_handle = tempfile.NamedTemporaryFile(prefix="gharconnect-agent-response-", suffix=".wav", delete=False)
@@ -77,7 +85,7 @@ async def start_voice_interaction(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Agent voice interaction failed")
+        log_failure(logger, "Agent voice interaction failed")
         raise HTTPException(status_code=502, detail="Voice interaction is temporarily unavailable") from exc
     finally:
         await file.close()
@@ -117,10 +125,11 @@ def propose_revised_call_time(proposal_id: uuid.UUID, payload: AgentInteractionR
         raise HTTPException(status_code=403, detail="Only a call participant can suggest another time")
     if proposal.status != ProposalStatus.RESCHEDULE_REQUESTED:
         raise HTTPException(status_code=409, detail="This invitation is not awaiting a revised time")
+    require_public_ai_requests(db, 6)
     try:
         return AgentService(db, actor, reschedule_of_id=proposal.id).run(payload.message)
     except Exception as exc:
-        logger.exception("Call reschedule interaction failed")
+        log_failure(logger, "Call reschedule interaction failed")
         raise HTTPException(status_code=502, detail="The revised call time could not be prepared") from exc
 
 

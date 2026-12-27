@@ -7,6 +7,7 @@ class PreferencesConfirm(BaseModel):
     timezone: str = Field(min_length=1, max_length=64)
     preferred_call_start: time = time(8, 0)
     preferred_call_end: time = time(22, 0)
+    availability_enabled: bool = True
 
 
 class PreferenceOut(BaseModel):
@@ -14,6 +15,7 @@ class PreferenceOut(BaseModel):
     timezone: str
     preferred_call_start: time
     preferred_call_end: time
+    availability_enabled: bool = True
     confirmed_at: datetime | None
 
     model_config = ConfigDict(from_attributes=True)

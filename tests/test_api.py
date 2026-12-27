@@ -12,6 +12,23 @@ from backend.db import Base, get_db
 from backend.main import app
 
 
+def minimal_wav():
+    import struct
+    payload = b"\x00\x00"
+    return b"RIFF" + (36 + len(payload)).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16) + b"data" + len(payload).to_bytes(4, "little") + payload
+
+
+def install_test_database():
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    def override_db():
+        with sessions() as db:
+            yield db
+    app.dependency_overrides[get_db] = override_db
+    return engine
+
+
 class FakeIntentService:
     def extract(self, message):
         from backend.schemas.intent import IntentResult
@@ -59,6 +76,7 @@ def test_health_and_languages():
 
 
 def test_intent_uses_service_override():
+    engine = install_test_database()
     app.dependency_overrides[get_intent_service] = lambda: FakeIntentService()
     app.dependency_overrides[member_dep] = lambda: object()
     from backend.main import rate_limiter
@@ -70,9 +88,12 @@ def test_intent_uses_service_override():
         assert response.json()["intents"] == ["unknown"]
     finally:
         app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
 
 
 def test_voice_returns_private_audio_and_cleans_files(tmp_path):
+    engine = install_test_database()
     output_path = tmp_path / "generated.wav"
     fake_service = FakeVoiceService(output_path)
     app.dependency_overrides[get_voice_service] = lambda: fake_service
@@ -81,13 +102,15 @@ def test_voice_returns_private_audio_and_cleans_files(tmp_path):
     rate_limiter._entries.clear()
     try:
         with TestClient(app) as client:
-            response = client.post("/api/v1/voice", files={"file": ("clip.wav", b"fake-audio", "audio/wav")}, data={"language_code": "hi-IN", "speaker": "simran_hi_conversation"})
+            response = client.post("/api/v1/voice", files={"file": ("clip.wav", minimal_wav(), "audio/wav")}, data={"language_code": "hi-IN", "speaker": "simran_hi_conversation"})
         assert response.status_code == 200
         assert base64.b64decode(response.json()["response_audio_base64"]) == b"mock-wav-audio"
         assert fake_service.called
         assert not output_path.exists()
     finally:
         app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
 
 
 def test_voice_rejects_unsupported_audio():
@@ -111,3 +134,90 @@ def test_voice_enforces_size_limit(tmp_path):
         assert response.status_code == 413
     finally:
         app.dependency_overrides.clear()
+
+
+def test_voice_accepts_browser_webm_opus_mime_and_extension(tmp_path):
+    engine = install_test_database()
+    output_path = tmp_path / "generated.wav"
+    fake_service = FakeVoiceService(output_path)
+    app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
+    browser_webm = b"\x1aE\xdf\xa3\x42\x86\x81\x01\x1f\x43\xb6\x75\x84\x81\x00\x00\xa3\x84\x81\x00\x00\x00"
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/voice", files={"file": ("dor-voice.webm", browser_webm, "audio/webm;codecs=opus")})
+        assert response.status_code == 200
+        assert fake_service.called
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_voice_rejects_mime_extension_mismatch_before_service_call(tmp_path):
+    fake_service = FakeVoiceService(tmp_path / "generated.wav")
+    app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/voice", files={"file": ("dor-voice.wav", b"\x1aE\xdf\xa3\x42\x86\x81\x01", "audio/webm;codecs=opus")})
+        assert response.status_code == 415
+        assert not fake_service.called
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_voice_rejects_corrupt_container_before_service_call(tmp_path):
+    fake_service = FakeVoiceService(tmp_path / "generated.wav")
+    app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/voice", files={"file": ("dor-voice.webm", b"not a media container", "audio/webm;codecs=opus")})
+        assert response.status_code == 400
+        assert not fake_service.called
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_voice_rejects_header_only_webm_without_audio_frames(tmp_path):
+    fake_service = FakeVoiceService(tmp_path / "generated.wav")
+    app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
+    empty_webm = b"\x1aE\xdf\xa3\x42\x86\x81\x01\x1f\x43\xb6\x75\x84\x81\x00\x00"
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/voice", files={"file": ("dor-voice.webm", empty_webm, "audio/webm;codecs=opus")})
+        assert response.status_code == 400
+        assert not fake_service.called
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_voice_rejects_empty_recording_before_service_call(tmp_path):
+    fake_service = FakeVoiceService(tmp_path / "generated.wav")
+    app.dependency_overrides[get_voice_service] = lambda: fake_service
+    app.dependency_overrides[member_dep] = lambda: object()
+    from backend.main import rate_limiter
+    rate_limiter._entries.clear()
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/voice", files={"file": ("dor-voice.webm", b"", "audio/webm;codecs=opus")})
+        assert response.status_code == 400
+        assert not fake_service.called
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_safari_m4a_mime_and_extension_match():
+    from backend.audio_formats import supported_audio_extension
+    assert supported_audio_extension("dor-voice.m4a", "audio/mp4;codecs=mp4a.40.2") == ".m4a"
+    assert supported_audio_extension("dor-voice.m4a", "audio/webm;codecs=opus") is None

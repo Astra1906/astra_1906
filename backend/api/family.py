@@ -6,9 +6,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from backend.config import APP_ENV, DEMO_IDENTITY_ENABLED
 from backend.db import get_db
-from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, MemberSchedulingPreference, SchedulingMode, UpdateStatus
+from backend.models import AvailabilitySlot, FamilyCircle, FamilyEvent, FamilyUpdate, Member, MemberRole, UpdateStatus
 from backend.schemas.family import AvailabilityConfirmation, AvailabilityOut, CircleOut, DemoFamilyCreate, EventOut, MemberCreate, MemberOut, UpdateConfirmation, UpdateOut
 from backend.api.identity import resolve_member
+from backend.scheduling_preferences import initialize_member_schedule
+from backend.observability import log_failure
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/family", tags=["family"])
@@ -45,7 +47,7 @@ def create_demo_family(payload: DemoFamilyCreate, db: Session = Depends(get_db))
     member = Member(family_id=family.id, display_name=payload.member_name.strip(), role=MemberRole.ADMIN)
     db.add(member)
     db.flush()
-    db.add(MemberSchedulingPreference(member_id=member.id, family_id=family.id, mode=SchedulingMode.LEGACY_EXPLICIT, timezone="Asia/Kolkata"))
+    initialize_member_schedule(db, member, payload.timezone)
     db.commit()
     db.refresh(family)
     db.refresh(member)
@@ -69,11 +71,13 @@ def add_member(payload: MemberCreate, member: Member = Depends(member_dep), db: 
     new_member = Member(family_id=member.family_id, display_name=payload.display_name.strip())
     db.add(new_member)
     try:
+        db.flush()
+        initialize_member_schedule(db, new_member, payload.timezone)
         db.commit()
         db.refresh(new_member)
     except Exception as exc:
         db.rollback()
-        logger.exception("Member creation failed")
+        log_failure(logger, "Member creation failed")
         raise HTTPException(status_code=409, detail="Member could not be created") from exc
     return new_member
 

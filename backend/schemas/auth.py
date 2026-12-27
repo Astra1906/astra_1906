@@ -43,6 +43,7 @@ class UserOut(BaseModel):
 class FamilyCreateRequest(BaseModel):
     family_name: str = Field(min_length=1, max_length=120)
     display_name: str = Field(min_length=1, max_length=120)
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class InvitationCreateRequest(BaseModel):
@@ -59,6 +60,11 @@ class InvitationOut(BaseModel):
 class InvitationRedeemRequest(BaseModel):
     code: str = Field(min_length=32, max_length=100)
     display_name: str = Field(min_length=1, max_length=120)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+class DemoSessionCreate(BaseModel):
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class DemoSessionOut(BaseModel):

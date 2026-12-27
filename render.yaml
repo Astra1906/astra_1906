@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: dor-api
+    runtime: python
+    autoDeploy: false
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.5
+      - key: APP_ENV
+        value: production
+      - key: AUTH_JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: MIGRATION_DATABASE_URL
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: DEMO_IDENTITY_ENABLED
+        value: "false"
+      - key: DEMO_SESSIONS_ENABLED
+        value: "false"
+      - key: PUBLIC_REGISTRATION_ENABLED
+        value: "false"
+      - key: DEMO_SESSION_TTL_HOURS
+        value: "4"
+      - key: MAX_ACTIVE_DEMO_SESSIONS
+        value: "50"
+      - key: PUBLIC_DAILY_AI_REQUEST_BUDGET
+        value: "250"
+      - key: SARVAM_PRISM_ENABLED
+        value: "false"
+      - key: PROACTIVE_DAILY_AI_REQUEST_BUDGET
+        value: "25"

@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time
 from enum import Enum
 from pydantic import BaseModel, Field, field_validator
 
@@ -10,6 +10,9 @@ class Intent(str, Enum):
     REQUEST_BRIEFING = "request_briefing"
     ASK_FAMILY_INFO = "ask_family_info"
     UNKNOWN = "unknown"
+    CREATE_COMMITMENT = "create_commitment"
+    LIST_COMMITMENTS = "list_commitments"
+    COMPLETE_COMMITMENT = "complete_commitment"
 
 
 class FamilyEvent(BaseModel):
@@ -32,6 +35,20 @@ class AvailabilityUpdate(BaseModel):
     all_day: bool = False
 
 
+class CommitmentDraft(BaseModel):
+    description: str
+    target_name: str | None = None
+    source_event_title: str | None = None
+    due_at: datetime | None = None
+    event_offset_minutes: int | None = None
+    time_reference: str | None = None
+
+
+class CommitmentCompletionRequest(BaseModel):
+    target_name: str | None = None
+    commitment_reference: str | None = None
+
+
 class IntentResult(BaseModel):
 
     intents: list[Intent] = Field(min_length=1)
@@ -45,6 +62,9 @@ class IntentResult(BaseModel):
     availability: list[AvailabilityUpdate] = Field(
         default_factory=list
     )
+
+    commitment_drafts: list[CommitmentDraft] = Field(default_factory=list)
+    completion_requests: list[CommitmentCompletionRequest] = Field(default_factory=list)
 
     @field_validator("intents", mode="before")
     @classmethod

@@ -11,6 +11,7 @@ from backend import models
 from backend.api import family as family_api
 from backend.db import Base, get_db
 from backend.main import app
+from backend.config import FAMILY_TIMEZONE
 
 
 @pytest.fixture
@@ -51,6 +52,7 @@ def test_models_include_required_tables_and_foreign_keys():
         "notification_preferences", "proactive_suggestions", "language_verifications",
         "users", "family_invitations", "demo_sessions",
         "member_scheduling_preferences", "busy_intervals",
+        "family_commitments", "daily_scheduler_budgets", "member_daily_suggestion_budgets", "public_ai_daily_budgets",
     }
     assert models.FamilyUpdate.__table__.c.author_id.foreign_keys
     assert models.AvailabilitySlot.__table__.c.member_id.foreign_keys
@@ -66,6 +68,22 @@ def test_family_isolation_uses_demo_identity_not_client_family_id(database):
     other = client.get("/api/v1/family/members", headers={"X-Demo-Member-ID": str(member_b)})
     assert [item["display_name"] for item in other.json()] == ["Ravi"]
     assert family_a != family_b
+
+
+def test_adding_member_initializes_default_schedule(database):
+    sessions, (member_a, _, family_a, _) = database
+    client = TestClient(app)
+    response = client.post("/api/v1/family/members", headers={"X-Demo-Member-ID": str(member_a)}, json={"display_name": "Mira", "timezone": "Invalid/Timezone"})
+    assert response.status_code == 201
+    with sessions() as db:
+        created = db.get(models.Member, uuid.UUID(response.json()["id"]))
+        preference = db.get(models.MemberSchedulingPreference, created.id)
+        assert created.family_id == family_a
+        assert preference.mode == models.SchedulingMode.BUSY_TIME
+        assert preference.timezone == FAMILY_TIMEZONE
+        assert preference.preferred_call_start.isoformat().startswith("08:00")
+        assert preference.preferred_call_end.isoformat().startswith("22:00")
+        assert preference.availability_enabled and preference.confirmed_at is not None
 
 
 def test_confirmed_update_is_persisted_for_own_family(database):

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from backend.config import FAMILY_TIMEZONE
 from backend.models import AvailabilitySlot, BusyInterval, CallProposal, MemberSchedulingPreference, ProposalStatus, SchedulingMode
 
 HORIZON_DAYS = 21
@@ -88,10 +89,17 @@ class AvailabilityCalculator:
     def free_intervals(self, family_id: uuid.UUID, member_id: uuid.UUID) -> list[tuple[datetime, datetime]]:
         pref = self.preference(member_id)
         if pref is None:
-            # Compatibility for databases created before the preference migration and
-            # direct legacy API writes: an explicit confirmed slot remains consent.
-            mode = SchedulingMode.LEGACY_EXPLICIT
+            legacy_slot_id = self.db.scalar(select(AvailabilitySlot.id).where(
+                AvailabilitySlot.family_id == family_id, AvailabilitySlot.member_id == member_id,
+                AvailabilitySlot.confirmed.is_(True), AvailabilitySlot.ends_at > self.now,
+                AvailabilitySlot.starts_at < self.end,
+            ).limit(1))
+            # Keep old confirmed slots explicit; a member without those rows gets the
+            # new defaults even when a deployment has not yet completed its backfill.
+            mode = SchedulingMode.LEGACY_EXPLICIT if legacy_slot_id else SchedulingMode.BUSY_TIME
         else:
+            if not pref.availability_enabled:
+                return []
             mode = pref.mode
         if mode == SchedulingMode.UNCONFIGURED:
             return []
@@ -103,17 +111,18 @@ class AvailabilityCalculator:
             )).all()
             windows = [(max(x.starts_at.replace(tzinfo=timezone.utc) if x.starts_at.tzinfo is None else x.starts_at.astimezone(timezone.utc), self.now), min(x.ends_at.replace(tzinfo=timezone.utc) if x.ends_at.tzinfo is None else x.ends_at.astimezone(timezone.utc), self.end)) for x in slots]
         else:
-            assert pref is not None
-            zone = ZoneInfo(pref.timezone)
+            zone = ZoneInfo(pref.timezone if pref else FAMILY_TIMEZONE)
+            preferred_start = pref.preferred_call_start if pref else time(8)
+            preferred_end = pref.preferred_call_end if pref else time(22)
             local_first = self.now.astimezone(zone).date()
             local_last = self.end.astimezone(zone).date()
             windows = []
-            day = local_first - timedelta(days=1) if pref.preferred_call_end <= pref.preferred_call_start else local_first
+            day = local_first - timedelta(days=1) if preferred_end <= preferred_start else local_first
             while day <= local_last:
                 try:
-                    start = _localize(day, pref.preferred_call_start, zone)
-                    end_day = day + (timedelta(days=1) if pref.preferred_call_end <= pref.preferred_call_start else timedelta())
-                    end = _localize(end_day, pref.preferred_call_end, zone)
+                    start = _localize(day, preferred_start, zone)
+                    end_day = day + (timedelta(days=1) if preferred_end <= preferred_start else timedelta())
+                    end = _localize(end_day, preferred_end, zone)
                 except ValueError:
                     day += timedelta(days=1)
                     continue

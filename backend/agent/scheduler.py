@@ -9,18 +9,22 @@ from backend.db import SessionLocal, engine
 from backend.models import FamilyCircle
 
 logger = logging.getLogger(__name__)
+from backend.observability import log_failure
 ADVISORY_LOCK_ID = 1_195_922_225
 
 
-def evaluate_all_families() -> None:
+def evaluate_all_families(stop_event: threading.Event | None = None) -> None:
+    should_stop = lambda: stop_event is not None and stop_event.is_set()
     with SessionLocal() as db:
         family_ids = db.scalars(select(FamilyCircle.id)).all()
         for family_id in family_ids:
+            if should_stop():
+                return
             try:
-                logger.info("Proactive evaluation result: %s", ProactiveService(db).evaluate_family(family_id))
+                logger.info("Proactive evaluation result: %s", ProactiveService(db, should_stop=should_stop).evaluate_family(family_id))
             except Exception:
                 db.rollback()
-                logger.exception("Scheduled proactive evaluation failed for a family")
+                log_failure(logger, "Scheduled proactive evaluation failed for a family")
 
 
 class ProactiveRunner:
@@ -60,10 +64,13 @@ class ProactiveRunner:
 
     def run_cycle(self) -> bool:
         try:
-            self.callback()
+            if self.callback is evaluate_all_families:
+                self.callback(self.stop_event)
+            else:
+                self.callback()
             return True
         except Exception:
-            logger.exception("Proactive runner cycle failed; it will retry next cycle")
+            log_failure(logger, "Proactive runner cycle failed; it will retry next cycle")
             return False
 
     def close(self) -> None:

@@ -9,6 +9,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     runner = ProactiveRunner()
     signal.signal(signal.SIGTERM, lambda *_: runner.stop())
+    signal.signal(signal.SIGINT, lambda *_: runner.stop())
     try:
         runner.run_forever()
     except KeyboardInterrupt:

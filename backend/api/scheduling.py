@@ -7,11 +7,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.api.family import member_dep
+from backend.config import FAMILY_TIMEZONE
 from backend.availability import AvailabilityCalculator, _expanded_busy
 from backend.db import get_db
 from backend.models import BusyInterval, CallProposal, Member, MemberSchedulingPreference, ProposalStatus, SchedulingMode
+from backend.scheduling_preferences import initialize_member_schedule
 from backend.schemas.scheduling import BusyIntervalInput, BusyIntervalOut, InterpretInput, PreferenceOut, PreferencesConfirm, ScheduleDay, WeekOut
 from backend.services.busy_parser import parse_busy_request
+from backend.public_ai_budget import require_public_ai_requests
 
 router = APIRouter(prefix="/api/v1/family/scheduling", tags=["scheduling"])
 
@@ -37,18 +40,15 @@ def _get_pref(db: Session, member: Member):
 
 
 def _ensure_pref(db: Session, member: Member, zone: str):
-    pref = _get_pref(db, member)
-    if pref is None:
-        pref = MemberSchedulingPreference(member_id=member.id, family_id=member.family_id, mode=SchedulingMode.UNCONFIGURED, timezone=zone)
-        db.add(pref)
-        db.flush()
+    pref = initialize_member_schedule(db, member, zone)
+    db.flush()
     return pref
 
 
 @router.get("/preferences", response_model=PreferenceOut)
 def preferences(member: Member = Depends(member_dep), db: Session = Depends(get_db)):
     pref = _get_pref(db, member)
-    return pref or {"mode": "unconfigured", "timezone": "Asia/Kolkata", "preferred_call_start": time(8), "preferred_call_end": time(22), "confirmed_at": None}
+    return pref or {"mode": "busy_time", "timezone": FAMILY_TIMEZONE, "preferred_call_start": time(8), "preferred_call_end": time(22), "availability_enabled": True, "confirmed_at": None}
 
 
 @router.put("/preferences/confirm", response_model=PreferenceOut)
@@ -59,6 +59,7 @@ def confirm_preferences(payload: PreferencesConfirm, member: Member = Depends(me
     pref = _ensure_pref(db, member, payload.timezone)
     pref.mode, pref.timezone = SchedulingMode.BUSY_TIME, payload.timezone
     pref.preferred_call_start, pref.preferred_call_end = payload.preferred_call_start, payload.preferred_call_end
+    pref.availability_enabled = payload.availability_enabled
     pref.confirmed_at = datetime.now(timezone.utc)
     db.commit(); db.refresh(pref)
     return pref
@@ -113,8 +114,8 @@ def delete_busy(interval_id: uuid.UUID, member: Member = Depends(member_dep), db
 
 @router.get("/week", response_model=WeekOut)
 def week(week_of: date | None = None, member: Member = Depends(member_dep), db: Session = Depends(get_db)):
-    pref = _get_pref(db, member); mode = pref.mode if pref else SchedulingMode.UNCONFIGURED
-    tzname = pref.timezone if pref else "Asia/Kolkata"; zone = _zone(tzname)
+    pref = _get_pref(db, member); mode = pref.mode if pref else SchedulingMode.BUSY_TIME
+    tzname = pref.timezone if pref else FAMILY_TIMEZONE; zone = _zone(tzname)
     start_day = week_of or (datetime.now(zone).date() - timedelta(days=datetime.now(zone).weekday()))
     rows = db.scalars(select(BusyInterval).where(BusyInterval.family_id == member.family_id, BusyInterval.member_id == member.id)).all()
     free = AvailabilityCalculator(db).free_intervals(member.family_id, member.id)
@@ -148,11 +149,12 @@ def week(week_of: date | None = None, member: Member = Depends(member_dep), db: 
 def interpret(payload: InterpretInput, member: Member = Depends(member_dep), db: Session = Depends(get_db)):
     # Extraction returns a draft only; this endpoint never writes a schedule.
     pref = _get_pref(db, member)
-    local_today = datetime.now(_zone(pref.timezone if pref else "Asia/Kolkata")).date()
+    local_today = datetime.now(_zone(pref.timezone if pref else FAMILY_TIMEZONE)).date()
     parsed = parse_busy_request(payload.message, today=local_today)
     if parsed:
         return {"intents": ["update_availability"], "drafts": [parsed], "requires_confirmation": True, "selection_method": "deterministic_structured_parser"}
     from backend.services.intent_service import IntentService
+    require_public_ai_requests(db, 1)
     result = IntentService().extract(payload.message)
     drafts = [item.model_dump(mode="json") for item in result.availability]
     if not drafts: raise HTTPException(status_code=422, detail="I could not identify a busy time. Add a date and start and end time.")
