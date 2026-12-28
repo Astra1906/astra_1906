@@ -7,6 +7,7 @@
     "dev": "vite --host localhost",
     "check": "tsc -b",
     "build": "tsc -b && vite build",
+    "test:cold-start": "node --test tests/*.test.mjs",
     "preview": "vite preview --host localhost"
   },
   "dependencies": {

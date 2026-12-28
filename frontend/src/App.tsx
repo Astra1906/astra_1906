@@ -12,6 +12,7 @@ import { VoiceRecorder } from './components/VoiceRecorder'
 import { AvailabilityPlanner } from './components/AvailabilityPlanner'
 import { CommitmentsPage } from './components/CommitmentsPage'
 import { ThreadLogo } from './components/ThreadLogo'
+import { BackendHealthUnavailable, BackendWarmupTimedOut, SingleFlightGate, waitForBackendReady } from './backendWarmup'
 import type {
   AgentResult, AvailabilitySlot, Briefing, CallProposal, Circle, FamilyEvent, FamilyCommitment,
   FamilyUpdate, Language, Member, Notification, NotificationPreference,
@@ -82,10 +83,47 @@ function App() {
   const [simpleMode, setSimpleMode] = useState(() => localStorage.getItem('gharconnect-simple') === 'true')
   const [languageCode, setLanguageCode] = useState(() => localStorage.getItem('gharconnect-language') || 'hi-IN')
   const [reloadKey, setReloadKey] = useState(0)
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'waking' | 'connecting' | 'ready' | 'timeout' | 'error'>('checking')
+  const [backendFailure, setBackendFailure] = useState('')
+  const [startupActionLabel, setStartupActionLabel] = useState('')
   const loadSequence = useRef(0)
   const callLoadSequence = useRef(0)
+  const warmupPromiseRef = useRef<Promise<void> | null>(null)
+  const backendReadyRef = useRef(false)
+  const pendingStartupActionRef = useRef<(() => Promise<void>) | null>(null)
+  const startupActionGate = useRef(new SingleFlightGate())
+  const retryGate = useRef(new SingleFlightGate())
   const currentMember = session?.members.find((member) => member.id === session.memberId)
   const familyTitle = data.family?.name || 'Your family'
+
+  const ensureBackendReady = useCallback((manualRetry = false) => {
+    if (manualRetry) {
+      warmupPromiseRef.current = null
+      backendReadyRef.current = false
+    }
+    if (backendReadyRef.current) return Promise.resolve()
+    if (!warmupPromiseRef.current) {
+      setBackendStatus('checking')
+      setBackendFailure('')
+      warmupPromiseRef.current = waitForBackendReady({
+        check: (timeoutMs) => api.health(timeoutMs),
+        onTemporaryFailure: (phase) => setBackendStatus(phase),
+      }).then(() => {
+        backendReadyRef.current = true
+        setBackendStatus('ready')
+        setBackendFailure('')
+      }).catch((cause: unknown) => {
+        setBackendStatus(cause instanceof BackendWarmupTimedOut ? 'timeout' : 'error')
+        setBackendFailure(cause instanceof Error ? cause.message : 'Dor could not be reached.')
+        throw cause
+      })
+    }
+    return warmupPromiseRef.current
+  }, [])
+
+  useEffect(() => {
+    void ensureBackendReady().catch(() => undefined)
+  }, [ensureBackendReady])
 
   useEffect(() => {
     if (!toast) return
@@ -206,10 +244,34 @@ function App() {
     setToast({ kind: 'success', text })
   }
 
-  async function openDemo() {
-    setBusy('demo')
+  async function runAfterBackendReady(label: 'demo' | 'auth', action: () => Promise<void>) {
+    if (!startupActionGate.current.tryAcquire()) return
+    pendingStartupActionRef.current = action
+    setStartupActionLabel(label)
+    setBusy(label)
     setToast(null)
+    let actionStarted = false
     try {
+      await ensureBackendReady()
+      pendingStartupActionRef.current = null
+      setStartupActionLabel('')
+      actionStarted = true
+      await action()
+    } catch (cause) {
+      if (!actionStarted && (cause instanceof BackendWarmupTimedOut || cause instanceof BackendHealthUnavailable)) return
+      pendingStartupActionRef.current = null
+      setStartupActionLabel('')
+      handleError(cause)
+    } finally {
+      if (!pendingStartupActionRef.current) {
+        startupActionGate.current.release()
+        setBusy('')
+      }
+    }
+  }
+
+  async function openDemo() {
+    await runAfterBackendReady('demo', async () => {
       const demo = await api.createDemoSession()
       const members = demo.members.map((member) => ({ ...member, family_id: demo.family_id, active: true }))
       setSession({ token: demo.access_token, kind: 'demo', expiresAt: demo.expires_at, familyId: demo.family_id, memberId: demo.current_member_id, members })
@@ -217,10 +279,38 @@ function App() {
       setAgentResult(null)
       setPage('home')
       setScreen('app')
+    })
+  }
+
+  async function retryBackend() {
+    if (!retryGate.current.tryAcquire()) return
+    const pendingAction = pendingStartupActionRef.current
+    let actionStarted = false
+    try {
+      await ensureBackendReady(true)
+      // Only resume an action that was already waiting when this manual retry
+      // began. A newly clicked action shares the health promise and resumes itself.
+      const action = pendingAction
+      if (action) {
+        pendingStartupActionRef.current = null
+        setStartupActionLabel('')
+        actionStarted = true
+        await action()
+      }
     } catch (cause) {
+      if (!actionStarted && (cause instanceof BackendWarmupTimedOut || cause instanceof BackendHealthUnavailable)) return
+      pendingStartupActionRef.current = null
+      setStartupActionLabel('')
       handleError(cause)
     } finally {
-      setBusy('')
+      retryGate.current.release()
+      if (!pendingStartupActionRef.current) {
+        startupActionGate.current.release()
+        setBusy('')
+      } else if (pendingAction) {
+        // A further manual health check can continue this not-yet-sent action.
+        pendingStartupActionRef.current = pendingAction
+      }
     }
   }
 
@@ -447,11 +537,17 @@ function App() {
   }
 
   if (screen === 'landing') {
-    return <LandingPage onDemo={() => void openDemo()} onAuth={(mode) => { setAuthMode(mode); setScreen('auth') }} busy={busy === 'demo'} toast={toast} clearToast={() => setToast(null)} />
+    return <>
+      <LandingPage onDemo={() => void openDemo()} onAuth={(mode) => { setAuthMode(mode); setScreen('auth') }} busy={busy === 'demo'} toast={toast} clearToast={() => setToast(null)} backendStatus={backendStatus} backendFailure={backendFailure} onRetryBackend={() => void retryBackend()} />
+      {startupActionLabel && backendStatus !== 'ready' && <BackendWarmupOverlay status={backendStatus} message={backendFailure} onRetry={() => void retryBackend()} />}
+    </>
   }
 
   if (screen === 'auth') {
-    return <AuthPage mode={authMode} setMode={setAuthMode} onBack={() => setScreen('landing')} onAuthenticated={(token, expires, email) => void establishAccount(token, expires, email)} onError={handleError} busy={busy} setBusy={setBusy} />
+    return <>
+      <AuthPage mode={authMode} setMode={setAuthMode} onBack={() => setScreen('landing')} onAuthenticated={establishAccount} onSubmitAction={(action) => void runAfterBackendReady('auth', action)} busy={busy} backendStatus={backendStatus} backendFailure={backendFailure} onRetryBackend={() => void retryBackend()} />
+      {startupActionLabel && backendStatus !== 'ready' && <BackendWarmupOverlay status={backendStatus} message={backendFailure} onRetry={() => void retryBackend()} />}
+    </>
   }
 
   if (screen === 'setup' && session) {
@@ -479,10 +575,13 @@ function App() {
 
 export default App
 
-function LandingPage({ onDemo, onAuth, busy, toast, clearToast }: { onDemo: () => void; onAuth: (mode: AuthMode) => void; busy: boolean; toast: Toast | null; clearToast: () => void }) {
+type BackendStatus = 'checking' | 'waking' | 'connecting' | 'ready' | 'timeout' | 'error'
+
+function LandingPage({ onDemo, onAuth, busy, toast, clearToast, backendStatus, backendFailure, onRetryBackend }: { onDemo: () => void; onAuth: (mode: AuthMode) => void; busy: boolean; toast: Toast | null; clearToast: () => void; backendStatus: BackendStatus; backendFailure: string; onRetryBackend: () => void }) {
   return (
     <div className="landing-page dor-landing">
       {toast && <ToastBanner toast={toast} onClose={clearToast} />}
+      <BackendStatusNotice status={backendStatus} message={backendFailure} onRetry={onRetryBackend} />
       <header className="landing-nav dor-landing-nav"><Brand /><nav aria-label="Landing page"><a href="#how">Our thread</a><a href="#preview">A closer look</a></nav><div className="landing-nav-actions"><button className="text-button landing-signin" onClick={() => onAuth('login')} type="button">Log in</button><button className="button button-primary button-small" onClick={onDemo} disabled={busy} type="button">{busy ? <Spinner /> : 'Experience Dor'} <ArrowRight size={15} /></button></div></header>
       <main>
         <section className="hero-section dor-hero">
@@ -514,19 +613,18 @@ function Brand() {
   return <div className="dor-brand"><ThreadLogo className="brand-thread" title="Dor continuous thread logo" /><span><strong>dor<span>.</span></strong><small>The thread that keeps us close.</small></span></div>
 }
 
-function AuthPage({ mode, setMode, onBack, onAuthenticated, onError, busy, setBusy }: { mode: AuthMode; setMode: (mode: AuthMode) => void; onBack: () => void; onAuthenticated: (token: string, expires: string, email: string) => void; onError: (cause: unknown) => void; busy: string; setBusy: (value: string) => void }) {
+function AuthPage({ mode, setMode, onBack, onAuthenticated, onSubmitAction, busy, backendStatus, backendFailure, onRetryBackend }: { mode: AuthMode; setMode: (mode: AuthMode) => void; onBack: () => void; onAuthenticated: (token: string, expires: string, email: string) => Promise<void>; onSubmitAction: (action: () => Promise<void>) => void; busy: string; backendStatus: BackendStatus; backendFailure: string; onRetryBackend: () => void }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (busy) return
-    setBusy('auth')
-    try {
+    onSubmitAction(async () => {
       const response = mode === 'login' ? await api.login(email, password) : await api.register(email, password)
-      onAuthenticated(response.access_token, response.expires_at, email.trim().toLowerCase())
-    } catch (cause) { onError(cause) } finally { setBusy('') }
+      await onAuthenticated(response.access_token, response.expires_at, email.trim().toLowerCase())
+    })
   }
-  return <div className="auth-page"><button className="back-link" onClick={onBack} type="button">← Back to Dor</button><div className="auth-layout"><div className="auth-story"><Brand /><div className="auth-story-copy"><span className="eyebrow">A LITTLE MORE PRESENT</span><h1>Keep the<br />conversation<br /><em>close.</em></h1><p>Your family’s updates, time and moments together, in one private place.</p></div><div className="auth-story-foot"><span><LockKeyhole size={16} /> Private family circles</span><span><Heart size={16} /> Nothing sent without your say</span></div></div><div className="auth-card-wrap"><div className="auth-card"><div className="auth-card-icon"><Heart size={22} /></div><h2>{mode === 'login' ? 'Welcome back' : 'Make a little room'}</h2><p>{mode === 'login' ? 'Sign in to your family space.' : 'Create an account to start your family space.'}</p><div className="auth-tabs"><button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Sign in</button><button type="button" className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Create account</button></div><form onSubmit={(event) => void submit(event)} className="form-stack"><label>Email address<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label><label>Password<input type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={mode === 'register' ? 12 : 1} required value={password} onChange={(event) => setPassword(event.target.value)} placeholder={mode === 'register' ? 'At least 12 characters' : 'Your password'} /></label><button className="button button-primary auth-submit" disabled={busy === 'auth'} type="submit">{busy === 'auth' ? <Spinner /> : mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={17} /></button></form><div className="auth-divider"><span /> or <span /></div><button className="button button-soft auth-demo-button" onClick={onBack} type="button"><Users size={17} /> Looking for the live demo?</button><p className="auth-privacy"><ShieldCheck size={15} /> Your family information stays within your circle.</p></div><div className="auth-card-foot">By continuing, you agree to keep your family’s moments private.</div></div></div></div>
+  return <div className="auth-page"><BackendStatusNotice status={backendStatus} message={backendFailure} onRetry={onRetryBackend} /><button className="back-link" onClick={onBack} type="button">← Back to Dor</button><div className="auth-layout"><div className="auth-story"><Brand /><div className="auth-story-copy"><span className="eyebrow">A LITTLE MORE PRESENT</span><h1>Keep the<br />conversation<br /><em>close.</em></h1><p>Your family’s updates, time and moments together, in one private place.</p></div><div className="auth-story-foot"><span><LockKeyhole size={16} /> Private family circles</span><span><Heart size={16} /> Nothing sent without your say</span></div></div><div className="auth-card-wrap"><div className="auth-card"><div className="auth-card-icon"><Heart size={22} /></div><h2>{mode === 'login' ? 'Welcome back' : 'Make a little room'}</h2><p>{mode === 'login' ? 'Sign in to your family space.' : 'Create an account to start your family space.'}</p><div className="auth-tabs"><button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Sign in</button><button type="button" className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Create account</button></div><form onSubmit={(event) => void submit(event)} className="form-stack"><label>Email address<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label><label>Password<input type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={mode === 'register' ? 12 : 1} required value={password} onChange={(event) => setPassword(event.target.value)} placeholder={mode === 'register' ? 'At least 12 characters' : 'Your password'} /></label><button className="button button-primary auth-submit" disabled={busy === 'auth'} type="submit">{busy === 'auth' ? <Spinner /> : mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={17} /></button></form><div className="auth-divider"><span /> or <span /></div><button className="button button-soft auth-demo-button" onClick={onBack} type="button"><Users size={17} /> Looking for the live demo?</button><p className="auth-privacy"><ShieldCheck size={15} /> Your family information stays within your circle.</p></div><div className="auth-card-foot">By continuing, you agree to keep your family’s moments private.</div></div></div></div>
 }
 
 function FamilySetup({ token, email, onComplete, onBack, onError }: { token: string; email?: string; onComplete: (member: Member) => void; onBack: () => void; onError: (cause: unknown) => void }) {
@@ -859,4 +957,33 @@ function LoadingView() {
 }
 
 function Spinner() { return <span className="spinner" aria-label="Loading" /> }
+
+function BackendStatusNotice({ status, message, onRetry }: { status: BackendStatus; message: string; onRetry: () => void }) {
+  if (status === 'ready') return null
+  if (status === 'checking' || status === 'waking' || status === 'connecting') return <div className="backend-status-notice is-checking" role="status" aria-live="polite"><Spinner /><span>{status === 'waking' ? 'Getting your family space ready. Dor is waking after a quiet spell.' : 'Checking Dor’s connection. This health check uses no AI credits.'}</span></div>
+  return <div className="backend-status-notice" role="status" aria-live="polite">
+    <span>{status === 'timeout' ? 'Dor is taking longer than usual to wake.' : 'Dor’s backend could not be reached. Check your connection or the service configuration.'}</span>
+    {message && <small>{status === 'timeout' ? 'The automatic 120-second wait has ended.' : message}</small>}
+    <button type="button" onClick={onRetry}><RefreshCw size={14} /> Check again</button>
+  </div>
+}
+
+function BackendWarmupOverlay({ status, message, onRetry }: { status: BackendStatus; message: string; onRetry: () => void }) {
+  const waiting = status === 'checking' || status === 'waking' || status === 'connecting'
+  const timedOut = status === 'timeout'
+  return <div className="backend-warmup-scrim" role="dialog" aria-modal="true" aria-labelledby="backend-warmup-title" aria-describedby="backend-warmup-copy">
+    <section className="backend-warmup-card" aria-live="polite" aria-busy={waiting}>
+      <div className={`backend-warmup-mark${waiting ? ' is-warming' : ''}`}><ThreadLogo title="Dor continuous thread, loading" /></div>
+      <span className="eyebrow">A MOMENT, PLEASE</span>
+      <h2 id="backend-warmup-title">{waiting ? 'Getting your family space ready' : timedOut ? 'Dor is taking longer than usual' : 'We couldn’t reach Dor'}</h2>
+      <p id="backend-warmup-copy">{waiting
+        ? status === 'waking' ? 'Dor is waking after a quiet spell. Your request will continue as soon as it is ready.' : 'Checking the connection to your family space. This does not use any AI credits.'
+        : timedOut ? 'We waited for up to two minutes. Check again to resume the action you started.' : 'The backend responded in an unexpected way. Check the service URL and CORS settings, then try again.'}</p>
+      {waiting ? <div className="backend-warmup-progress"><i /><i /><i /></div> : <>
+        {message && <small className="backend-warmup-detail">{message}</small>}
+        <button className="button button-primary" type="button" onClick={onRetry}><RefreshCw size={16} /> Check again</button>
+      </>}
+    </section>
+  </div>
+}
 

@@ -61,6 +61,21 @@ export type FamilyInvitation = { code: string; expires_at: string; max_uses: num
 
 export const api = {
   baseUrl,
+  health: async (timeoutMs = 10_000): Promise<void> => {
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(`${baseUrl}/health`, { method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' }, signal: controller.signal })
+      if (!response.ok) throw new ApiError(`Dor health check returned HTTP ${response.status}.`, response.status)
+      const body = await response.json() as { status?: string }
+      if (body.status !== 'ok') throw new ApiError('Dor health check returned an unexpected response.', 502)
+    } catch (cause) {
+      if (cause instanceof ApiError) throw cause
+      throw new ApiError(controller.signal.aborted ? 'Dor health check timed out.' : 'Dor could not be reached. Check the connection and backend URL.', 0)
+    } finally {
+      window.clearTimeout(timeout)
+    }
+  },
   demoEnabled: import.meta.env.PROD
     ? (import.meta.env.VITE_DEMO_ENABLED as string | undefined) === 'true'
     : (import.meta.env.VITE_DEMO_ENABLED as string | undefined) !== 'false',
